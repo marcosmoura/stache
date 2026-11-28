@@ -77,6 +77,16 @@ pub const INCOMPLETE_REREAD_BACKOFF: [Duration; 4] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
 ];
+/// The waits before each re-read of the active application's focused window
+/// after an unresolved read (an Electron or Catalyst application right after an
+/// unhide often answers with no focused window yet). After the last one the
+/// focus is left to later events.
+pub const FOCUS_REREAD_BACKOFF: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+];
 /// The actor thread name.
 pub const ACTOR_THREAD_NAME: &str = "stache-tiling-actor";
 
@@ -690,7 +700,19 @@ pub struct Engine {
     track_retry: BTreeMap<ApplicationId, TrackRetry>,
     /// Backoff of re-reads of incomplete windows.
     incomplete: BTreeMap<WindowInstance, IncompleteRetry>,
+    /// Backoff of the unresolved focus read of the active application, keyed
+    /// by the state's `PendingFocus::reread`.
+    focus_reread: Option<FocusReread>,
     diag: Diag,
+}
+
+/// The active application's time-based focus re-read.
+#[derive(Clone, Copy, Debug)]
+struct FocusReread {
+    key: (ApplicationId, u64),
+    due: Option<Instant>,
+    /// Re-reads issued so far.
+    attempts: u8,
 }
 
 /// One incomplete window's time-based re-read.
@@ -792,6 +814,7 @@ impl Engine {
             settle: BTreeMap::new(),
             track_retry: BTreeMap::new(),
             incomplete: BTreeMap::new(),
+            focus_reread: None,
             diag: Diag::default(),
         }
     }
@@ -929,6 +952,7 @@ impl Engine {
         let settle_due = self.fire_settles(now);
         let retry_due = self.fire_track_retries(now);
         let incomplete_due = self.fire_incomplete_rereads(now);
+        let focus_due = self.fire_focus_rereads(now);
         let borders_due = self.tick_borders(now);
         let geometry = self.ingress.with(|pipeline| pipeline.geometry().next_deadline());
         Turn {
@@ -940,6 +964,7 @@ impl Engine {
                 settle_due,
                 retry_due,
                 incomplete_due,
+                focus_due,
                 borders_due,
             ]
             .into_iter()
@@ -1092,6 +1117,42 @@ impl Engine {
             }
         }
         next
+    }
+
+    /// Re-reads the active application's focused window after an unresolved
+    /// read, on the [`FOCUS_REREAD_BACKOFF`] schedule, and returns when the
+    /// next re-read is due. Nothing is armed while a read is in flight; the
+    /// backoff ends with the state's `PendingFocus::reread` or when the schedule
+    /// runs out.
+    fn fire_focus_rereads(&mut self, now: Instant) -> Option<Instant> {
+        let Some(key) = self.state.as_ref().and_then(|state| state.pending_focus.reread) else {
+            self.focus_reread = None;
+            return None;
+        };
+        let inflight = self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.pending_focus.inflight.contains(&key.0));
+        let entry = match &mut self.focus_reread {
+            Some(entry) if entry.key == key => entry,
+            slot => slot.insert(FocusReread { key, due: None, attempts: 0 }),
+        };
+        if inflight {
+            return None;
+        }
+        let due = if let Some(due) = entry.due {
+            due
+        } else {
+            let delay = FOCUS_REREAD_BACKOFF.get(usize::from(entry.attempts)).copied()?;
+            *entry.due.insert(now + delay)
+        };
+        if due > now {
+            return Some(due);
+        }
+        entry.due = None;
+        entry.attempts = entry.attempts.saturating_add(1);
+        let _ = self.ingress.submit(Input::RereadFocus(key.0));
+        None
     }
 
     /// Times the drag gesture in progress. One that outlives

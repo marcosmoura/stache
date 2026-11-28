@@ -1041,15 +1041,21 @@ impl<S: WindowSystem> Core<S> {
         let Some(rt) = self.runtime.as_mut().filter(|rt| rt.epoch == epoch) else {
             return FocusOutcome::WrongEpoch;
         };
-        let Some(app) = rt.apps.get(&application) else {
+        let Some(app) = rt.apps.get_mut(&application) else {
             return FocusOutcome::WrongEpoch;
         };
         match focused_token(&self.system, adapter, epoch, app) {
-            Ok(Some(window)) => FocusOutcome::Resolved(window),
-            Ok(None) => FocusOutcome::Unresolved,
-            Err(error) => {
+            Ok(outcome) => outcome,
+            // Accessibility was revoked: no later read can answer.
+            Err(error @ AxError::ApiDisabled) => {
                 rt.note_error(error);
                 FocusOutcome::Failed(error)
+            }
+            // A read that failed or timed out (typical right after an unhide)
+            // is an unknown answer a later read may resolve.
+            Err(error) => {
+                rt.note_error(error);
+                FocusOutcome::Unresolved
             }
         }
     }
@@ -2388,27 +2394,49 @@ fn suspend_unlisted<S: WindowSystem>(
     kinds
 }
 
-/// The tracked window that is the application's real `AXFocusedWindow`, read
-/// on the owner within the element timeout. `Ok(None)` when it has none or it is
-/// not tracked.
+/// The application's real `AXFocusedWindow`, read on the owner within the
+/// element timeout: [`FocusOutcome::Resolved`] for a tracked window (a new
+/// element of a tracked window, same `CGWindowID`, is rebound first),
+/// [`FocusOutcome::Unmanaged`] for a readable `AXWindow` that is not tracked,
+/// and [`FocusOutcome::Unresolved`] when it has none or the element cannot be
+/// read. Never another variant.
 fn focused_token<S: WindowSystem>(
     system: &S,
     adapter: AdapterId,
     epoch: RuntimeEpoch,
-    app: &AppState<S>,
-) -> Result<Option<WindowInstance>, AxError> {
+    app: &mut AppState<S>,
+) -> Result<FocusOutcome, AxError> {
     let ax = system.ax();
     ax.set_messaging_timeout(&app.element, ELEMENT_TIMEOUT)?;
     let focused = match ax.focused_window(&app.element) {
         Ok(element) => element,
-        Err(error) if error.is_absent() => return Ok(None),
+        Err(error) if error.is_absent() => return Ok(FocusOutcome::Unresolved),
         Err(error) => return Err(error),
     };
-    Ok(app
-        .windows
-        .iter()
-        .find(|held| ax.same_element(&held.element, &focused))
-        .map(|held| WindowInstance::new(adapter, epoch, app.id, held.serial)))
+    let id = app.id;
+    let token =
+        |serial: u64| FocusOutcome::Resolved(WindowInstance::new(adapter, epoch, id, serial));
+    if let Some(held) = app.windows.iter().find(|held| ax.same_element(&held.element, &focused)) {
+        return Ok(token(held.serial));
+    }
+    // A new element: unreadable proves nothing.
+    if ax.set_messaging_timeout(&focused, ELEMENT_TIMEOUT).is_err() {
+        return Ok(FocusOutcome::Unresolved);
+    }
+    // The same window under a new element (macOS replaced it): rebind it and
+    // keep the token. A rebind that cannot observe the new element still names
+    // the tracked window.
+    if let Ok(cg) = ax.window_id(&focused)
+        && let Some(index) = app.windows.iter().position(|held| held.cg == Some(cg))
+    {
+        let serial = app.windows[index].serial;
+        let _ = rebind::<S>(app, index, focused);
+        return Ok(token(serial));
+    }
+    match ax.window_string(&focused, WindowString::Role) {
+        Ok(role) if role == "AXWindow" => Ok(FocusOutcome::Unmanaged),
+        _ => Ok(FocusOutcome::Unresolved),
+    }
 }
 
 /// Resolves what a processed backlog deferred: a focus/main notification that
@@ -2550,7 +2578,8 @@ fn ax_event<S: WindowSystem>(
             if app.app_key == Some(key) {
                 supersede_focus(app, notification);
                 if notification == AxNotification::FocusedWindowChanged
-                    && let Ok(Some(window)) = focused_token(system, adapter, epoch, app)
+                    && let Ok(FocusOutcome::Resolved(window)) =
+                        focused_token(system, adapter, epoch, app)
                 {
                     // The application's real focused window is known: report it
                     // for its token instead of a change that names none.

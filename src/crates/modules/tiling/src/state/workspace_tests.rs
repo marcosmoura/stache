@@ -1980,13 +1980,15 @@ fn focus_read(world: &mut World, application: ApplicationId, outcome: FocusOutco
     });
 }
 
-/// The browser comes forward for its modal alert (an unresolved focus read);
-/// when the alert closes its focus returns to the window on hidden `files`.
+/// The browser comes forward for its modal alert (an untracked focused
+/// window); when the alert closes its focus returns to the window on hidden
+/// `files`.
 fn activate_for_dialog(world: &mut World, files: WindowInstance) {
     let browser = files.application();
     world.send(Input::Activated(browser));
-    focus_read(world, browser, FocusOutcome::Unresolved);
+    focus_read(world, browser, FocusOutcome::Unmanaged);
     assert_eq!(world.state.pending_focus.unmanaged, Some(browser));
+    assert_eq!(world.state.pending_focus.reread, None);
 }
 
 #[test]
@@ -2071,7 +2073,7 @@ fn a_focus_on_a_visible_workspace_ends_the_unmanaged_mark() {
         Some(world.ws("term").id)
     );
     world.send(Input::Activated(far.application()));
-    focus_read(&mut world, far.application(), FocusOutcome::Unresolved);
+    focus_read(&mut world, far.application(), FocusOutcome::Unmanaged);
     world.focus(near);
     assert_eq!(world.state.pending_focus.unmanaged, None);
     assert_eq!(world.state.focus.window, Some(near));
@@ -2088,4 +2090,89 @@ fn termination_ends_the_unmanaged_mark() {
         info: info(2, "com.browser", "Browser"),
     });
     assert_eq!(world.state.pending_focus.unmanaged, None);
+}
+
+fn focus_reads(effects: &[Effect], application: ApplicationId) -> usize {
+    effects
+        .iter()
+        .filter(
+            |e| matches!(e, Effect::ReadFocus { application: held, .. } if *held == application),
+        )
+        .count()
+}
+
+/// The `WhatsApp` case: the activated application's first focus read finds no
+/// focused window yet (right after its unhide). No mark is set, the re-read
+/// is requested, and its resolved answer switches as a normal activation.
+#[test]
+fn an_unresolved_activation_sets_no_mark_and_a_resolved_reread_switches() {
+    let (mut world, _, files) = dialog_world();
+    let browser = files.application();
+    world.send(Input::Activated(browser));
+    focus_read(&mut world, browser, FocusOutcome::Unresolved);
+    assert_eq!(world.state.pending_focus.unmanaged, None);
+    assert!(matches!(world.state.pending_focus.reread, Some((held, _)) if held == browser));
+    assert!(world.ws("term").visible, "no switch on an unknown answer");
+
+    let effects = world.send(Input::RereadFocus(browser));
+    assert_eq!(focus_reads(&effects, browser), 1, "{effects:?}");
+    // Still unresolved: the backoff stays armed (same key), one read at a time.
+    let key = world.state.pending_focus.reread;
+    focus_read(&mut world, browser, FocusOutcome::Unresolved);
+    assert_eq!(world.state.pending_focus.reread, key);
+    assert_eq!(focus_reads(&world.send(Input::RereadFocus(browser)), browser), 1);
+    assert_eq!(
+        focus_reads(&world.send(Input::RereadFocus(browser)), browser),
+        0,
+        "never a second read in flight"
+    );
+
+    focus_read(&mut world, browser, FocusOutcome::Resolved(files));
+    assert!(world.ws("files").visible && !world.ws("term").visible);
+    assert_eq!(world.state.focus.window, Some(files));
+    assert_eq!(world.state.pending_focus.reread, None);
+    assert_eq!(world.state.pending_focus.unmanaged, None);
+}
+
+#[test]
+fn an_unresolved_reread_of_an_application_no_longer_active_does_nothing() {
+    let (mut world, term, files) = dialog_world();
+    let browser = files.application();
+    world.send(Input::Activated(browser));
+    focus_read(&mut world, browser, FocusOutcome::Unresolved);
+    world.send(Input::Activated(term.application()));
+    assert_eq!(
+        world.state.pending_focus.reread, None,
+        "another activation decided"
+    );
+    assert_eq!(focus_reads(&world.send(Input::RereadFocus(browser)), browser), 0);
+    assert!(world.ws("term").visible);
+}
+
+#[test]
+fn a_focus_of_its_window_ends_the_unresolved_reread() {
+    let (mut world, _, files) = dialog_world();
+    let browser = files.application();
+    world.send(Input::Activated(browser));
+    focus_read(&mut world, browser, FocusOutcome::Unresolved);
+    world.focus(files);
+    assert_eq!(world.state.pending_focus.reread, None);
+    assert!(
+        world.ws("files").visible,
+        "a plain focus switches without a mark"
+    );
+    assert_eq!(focus_reads(&world.send(Input::RereadFocus(browser)), browser), 0);
+}
+
+/// The Finder Empty Trash case: an untracked focused window sets the mark and
+/// requests no re-read.
+#[test]
+fn an_unmanaged_activation_sets_the_mark_without_a_reread() {
+    let (mut world, _, files) = dialog_world();
+    let browser = files.application();
+    world.send(Input::Activated(browser));
+    focus_read(&mut world, browser, FocusOutcome::Unmanaged);
+    assert_eq!(world.state.pending_focus.unmanaged, Some(browser));
+    assert_eq!(world.state.pending_focus.reread, None);
+    assert_eq!(focus_reads(&world.send(Input::RereadFocus(browser)), browser), 0);
 }

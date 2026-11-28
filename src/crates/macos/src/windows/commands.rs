@@ -255,12 +255,21 @@ pub enum FrameReadOutcome {
 /// answer: the consumer decides what to do with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusOutcome {
-    /// The application's focused window, a tracked one.
+    /// The application's focused window, a tracked one. A new element of a
+    /// tracked window (same `CGWindowID`) is rebound and resolves to the same
+    /// token.
     Resolved(WindowInstance),
-    /// The application has no focused window, or it is not one this epoch
-    /// tracks. Nothing was emitted.
+    /// The application has a readable focused window (role `AXWindow`) that is
+    /// not tracked and matches no tracked window by `CGWindowID`, for example a
+    /// dialog or an alert. Nothing was emitted.
+    Unmanaged,
+    /// The answer is unknown: the application has no focused window, the read
+    /// failed or timed out, or the focused element cannot be read (a new
+    /// element that is not a readable `AXWindow`). Nothing was emitted; a later
+    /// read may resolve.
     Unresolved,
-    /// The read failed.
+    /// Accessibility is not granted ([`AxError::ApiDisabled`]): no later read
+    /// can answer.
     Failed(AxError),
     /// No such running epoch or tracked application.
     WrongEpoch,

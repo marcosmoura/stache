@@ -307,6 +307,10 @@ pub enum Input {
     /// The actor's backoff for a window known without a `CGWindowID` or a
     /// frame came due: read it again while it is still incomplete.
     RereadIncomplete(WindowInstance),
+    /// The actor's backoff for an unresolved focus read of the active
+    /// application came due: read its focused window again while nothing else
+    /// decided the focus.
+    RereadFocus(ApplicationId),
     /// Test hook: panics inside the transition (unwind builds).
     #[cfg(test)]
     PanicForTest,
@@ -962,19 +966,37 @@ pub struct PendingFocus {
     /// A focus was refused under [`Self::unmanaged`]: the application's
     /// "shown outside Stache" suppression is dropped so the planner hides it.
     pub rehide: bool,
+    /// The active application's focused-window read was unresolved (no window
+    /// yet, or an unreadable or failed read, as right after an unhide): the
+    /// actor reads it again on a short bounded backoff. Keyed by the transition
+    /// sequence it was set at, so a fresh activation restarts the backoff. Ends
+    /// like [`Self::unmanaged`], on any answer that is not unresolved, and on a
+    /// focus of one of its windows.
+    pub reread: Option<(ApplicationId, u64)>,
 }
 
 impl PendingFocus {
-    /// Ends the unmanaged-front mark (and its re-hide request).
+    /// Ends what an activation left undecided: the unmanaged-front mark (and
+    /// its re-hide request) and the unresolved-read backoff.
     pub(crate) const fn end_unmanaged(&mut self) {
         self.unmanaged = None;
         self.rehide = false;
+        self.reread = None;
     }
 
-    /// Ends the mark only when it belongs to `application`.
+    /// Ends the mark and the backoff only when they belong to `application`.
     pub(crate) fn end_unmanaged_of(&mut self, application: ApplicationId) {
         if self.unmanaged == Some(application) {
-            self.end_unmanaged();
+            self.unmanaged = None;
+            self.rehide = false;
+        }
+        self.end_reread_of(application);
+    }
+
+    /// Ends the unresolved-read backoff of `application`.
+    pub(crate) fn end_reread_of(&mut self, application: ApplicationId) {
+        if self.reread.is_some_and(|(held, _)| held == application) {
+            self.reread = None;
         }
     }
 }

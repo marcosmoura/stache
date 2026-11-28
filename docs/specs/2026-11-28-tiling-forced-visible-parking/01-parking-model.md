@@ -11,7 +11,7 @@ Pure state only, with no effects. Covers the trigger, the parked set, `home`, pa
 ## Requirements
 
 1. `ForcedTrigger::{UnmanagedFront, ShownOutside, Ambiguous, ObservedShown}` follows overview decision 1. The ledger facts come in as a read-only `BTreeMap<ApplicationId, LedgerFact>`. Each fact includes whether a hide is pending, waiting for confirmation, or planned this turn, so the requirement stays pure. (c) is false whenever any of those holds.
-2. No trigger applies while the application is active and `pending_focus.inflight` is set (option A).
+2. No trigger applies while the application is active and `pending_focus.inflight` is set (option A). The mark behind (a) comes only from an `Unmanaged` focus read (an untracked focused window) or a resolved token that is not adopted. An `Unresolved` read sets no mark and forces nothing: it only retries the read (`pending_focus.reread`).
 3. `parked_set(state) -> BTreeMap<WindowInstance, ParkTarget>` lists only the windows decision 1 allows. It never lists untracked or unmanaged windows.
 4. `ParkRecord { park, home, attempt, failed }`. `home` is captured from the last observed non-park frame before the first park write, and it is never updated from a park echo.
 5. End conditions follow decision 2. A reload keeps records. A window that becomes needed mid-park stays parked, and while it is parked it does not count toward `InactiveWindowsStayVisible`.
@@ -24,6 +24,7 @@ Pure state only, with no effects. Covers the trigger, the parked set, `home`, pa
 - [ ] Trigger tests:
   - each of the four triggers on;
   - the mark without `active_application`;
+  - an `Unresolved` focus read (no mark) is never forced through (a);
   - a needed application and the host Finder are never forced;
   - **a plain workspace switch** (hide planned this turn, then during the confirmation wait) is never forced through (c);
   - an active application with a focus read in flight is never forced;

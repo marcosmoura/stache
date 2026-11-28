@@ -131,3 +131,68 @@ fn rebind_misses_yet_a_retired_window_still_listed_by_id_is_adopted_again() {
     assert_eq!(shots[0].cg_window_id, Some(100));
     assert_ne!(shots[0].window, tokens[0]);
 }
+
+// ---- the focused-window read ------------------------------------------------
+
+fn read_focus(h: &mut H, application: ApplicationId) -> FocusOutcome {
+    let epoch = h.epoch;
+    h.run(|reply| Command::FocusedWindow { epoch, application, reply })
+}
+
+#[test]
+fn focus_read_of_a_new_element_of_a_tracked_window_rebinds_and_resolves_its_token() {
+    let mut h = H::new();
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 1);
+    // macOS replaced the element (as after an unhide): same `CGWindowID` 100.
+    h.ax.kill(nodes[0]);
+    let fresh = window_node(&h.ax, 100);
+    h.ax.edit(app_el, |n| {
+        n.windows = Ok(vec![fresh]);
+        n.focused = Ok(fresh);
+    });
+    assert_eq!(read_focus(&mut h, app(1)), FocusOutcome::Resolved(tokens[0]));
+    assert_eq!(h.core.tracked_windows(), 1, "no second window is minted");
+    assert!(registered(&h, fresh) && !registered(&h, nodes[0]));
+    // The rebound element now names the same token.
+    h.obs.inject(500, AxNotification::WindowMoved, fresh);
+    h.turn();
+    assert_eq!(changes(&h.events(), WindowChange::Moved), vec![tokens[0]]);
+}
+
+#[test]
+fn focus_read_of_an_untracked_window_is_unmanaged() {
+    let mut h = H::new();
+    let (app_el, _nodes, _tokens) = h.app_with_windows(app(1), 500, 1);
+    let dialog = window_node(&h.ax, 900);
+    h.ax.edit(app_el, |n| n.focused = Ok(dialog));
+    assert_eq!(read_focus(&mut h, app(1)), FocusOutcome::Unmanaged);
+    assert_eq!(h.core.tracked_windows(), 1, "nothing is adopted");
+}
+
+#[test]
+fn focus_read_that_fails_or_finds_nothing_readable_is_unresolved() {
+    let mut h = H::new();
+    let (app_el, _nodes, _tokens) = h.app_with_windows(app(1), 500, 1);
+    h.ax.edit(app_el, |n| n.focused = Err(AxError::CannotComplete));
+    assert_eq!(read_focus(&mut h, app(1)), FocusOutcome::Unresolved);
+    h.ax.edit(app_el, |n| n.focused = Err(AxError::NoValue));
+    assert_eq!(read_focus(&mut h, app(1)), FocusOutcome::Unresolved);
+    // A new element whose role cannot be read proves nothing.
+    let unreadable = window_node(&h.ax, 901);
+    h.ax.edit(unreadable, |n| {
+        n.strings.insert(WindowString::Role, Err(AxError::CannotComplete));
+    });
+    h.ax.edit(app_el, |n| n.focused = Ok(unreadable));
+    assert_eq!(read_focus(&mut h, app(1)), FocusOutcome::Unresolved);
+}
+
+#[test]
+fn focus_read_with_accessibility_revoked_fails() {
+    let mut h = H::new();
+    let (app_el, _nodes, _tokens) = h.app_with_windows(app(1), 500, 1);
+    h.ax.edit(app_el, |n| n.focused = Err(AxError::ApiDisabled));
+    assert_eq!(
+        read_focus(&mut h, app(1)),
+        FocusOutcome::Failed(AxError::ApiDisabled)
+    );
+}

@@ -285,6 +285,85 @@ fn a_window_adopted_without_an_id_or_frame_is_reread_on_the_backoff_until_comple
     assert_eq!(snapshots_of(&rig, window), 3);
 }
 
+fn focus_reads_of(rig: &Rig, application: ApplicationId) -> usize {
+    rig.calls()
+        .iter()
+        .filter(|call| **call == FakeBackendCall::FocusedWindow(application))
+        .count()
+}
+
+/// Two listed applications with one window each; B is then activated while
+/// its focused-window read answers `Unresolved` (no focus scripted).
+fn activate_unresolved() -> (Rig, ApplicationId, WindowInstance) {
+    let mut rig = Rig::new("", vec![info(1, "com.a", "A"), info(2, "com.b", "B")], 64, 64);
+    rig.start();
+    let window = rig.token(2, 1);
+    rig.created(rig.token(1, 1), "a", 11);
+    rig.created(window, "b", 21);
+    rig.complete(app(1));
+    rig.complete(app(2));
+    rig.pump();
+    rig.ingress.submit(Input::Activated(app(2))).expect("activate");
+    rig.pump();
+    assert_eq!(focus_reads_of(&rig, app(2)), 1, "the activation read");
+    (rig, app(2), window)
+}
+
+/// The active application's unresolved focus read is issued again on the
+/// bounded backoff (100 ms, 250 ms, 500 ms, 1 s), then never again.
+#[test]
+fn an_unresolved_focus_read_is_reread_on_the_backoff_then_given_up() {
+    let (mut rig, b, _) = activate_unresolved();
+    let due = rig.engine.turn().next_deadline.expect("a wake for the re-read");
+    let now = crate::actor::Clock::now(&*rig.clock);
+    assert!(due > now && due <= now + Duration::from_millis(100), "{due:?}");
+    elapse(&mut rig, Duration::from_millis(99));
+    assert_eq!(focus_reads_of(&rig, b), 1, "nothing early");
+    elapse(&mut rig, Duration::from_millis(1));
+    assert_eq!(focus_reads_of(&rig, b), 2, "first re-read at 100 ms");
+    elapse(&mut rig, Duration::from_millis(250));
+    assert_eq!(focus_reads_of(&rig, b), 3, "second re-read 250 ms later");
+    elapse(&mut rig, Duration::from_millis(500));
+    assert_eq!(focus_reads_of(&rig, b), 4, "third re-read 500 ms later");
+    elapse(&mut rig, Duration::from_secs(1));
+    assert_eq!(focus_reads_of(&rig, b), 5, "fourth re-read 1 s later");
+    for _ in 0..5 {
+        elapse(&mut rig, Duration::from_secs(5));
+    }
+    assert_eq!(
+        focus_reads_of(&rig, b),
+        1 + crate::actor::FOCUS_REREAD_BACKOFF.len(),
+        "bounded by the backoff schedule"
+    );
+}
+
+/// A re-read that resolves ends the backoff and focuses the window.
+#[test]
+fn a_resolved_focus_reread_ends_the_backoff() {
+    let (mut rig, b, window) = activate_unresolved();
+    rig.backend.script_focused(b, window);
+    elapse(&mut rig, Duration::from_millis(100));
+    assert_eq!(focus_reads_of(&rig, b), 2);
+    assert_eq!(rig.snap().focus.window, Some(window));
+    for _ in 0..5 {
+        elapse(&mut rig, Duration::from_secs(5));
+    }
+    assert_eq!(focus_reads_of(&rig, b), 2, "nothing more is scheduled");
+}
+
+/// Another activation ends the backoff of the previous application.
+#[test]
+fn another_activation_ends_the_focus_reread() {
+    let (mut rig, b, _) = activate_unresolved();
+    rig.backend.script_focused(app(1), rig.token(1, 1));
+    rig.ingress.submit(Input::Activated(app(1))).expect("activate");
+    rig.pump();
+    for _ in 0..5 {
+        elapse(&mut rig, Duration::from_secs(5));
+    }
+    assert_eq!(focus_reads_of(&rig, b), 1, "B is never read again");
+}
+
 #[test]
 fn a_permanently_failing_launch_stops_retrying_after_the_bound() {
     let mut rig = Rig::new("", vec![info(1, "com.a", "A")], 64, 64);

@@ -103,6 +103,7 @@ fn apply(state: &mut TilingState, input: Input, fx: &mut Vec<Effect>) {
                 fx.push(Effect::Snapshot { stamp, window: token });
             }
         }
+        Input::RereadFocus(application) => reread_focus(state, application, fx),
         Input::GeometryBatch(tokens) => {
             let Some(stamp) = state.stamp else { return };
             for token in tokens {
@@ -966,6 +967,24 @@ pub(super) fn adopted_focus(state: &mut TilingState, token: WindowInstance) {
     }
 }
 
+/// The actor's backoff for an unresolved focus read came due: read again while
+/// the application is still active, the backoff is still its own and no read
+/// is in flight. Otherwise the backoff ends.
+fn reread_focus(state: &mut TilingState, application: ApplicationId, fx: &mut Vec<Effect>) {
+    let pending = state.pending_focus.reread.is_some_and(|(held, _)| held == application);
+    if !pending || state.pending_focus.inflight.contains(&application) {
+        return;
+    }
+    let tracked = state.apps.get(&application).is_some_and(|record| record.tracked);
+    match state.stamp {
+        Some(stamp) if tracked && state.active_application == Some(application) => {
+            state.pending_focus.inflight.insert(application);
+            fx.push(Effect::ReadFocus { stamp, application });
+        }
+        _ => state.pending_focus.end_reread_of(application),
+    }
+}
+
 /// Emits the focus reads requested during this transition.
 fn issue_focus_reads(state: &mut TilingState, fx: &mut Vec<Effect>) {
     let reads = std::mem::take(&mut state.pending_focus.reads);
@@ -1336,6 +1355,8 @@ pub(super) fn untrack(state: &mut TilingState, token: WindowInstance) {
 /// the mark and is followed.
 fn follow_focus(state: &mut TilingState, token: WindowInstance) {
     let application = token.application();
+    // The application's focus is known: no re-read is needed any more.
+    state.pending_focus.end_reread_of(application);
     if state.pending_focus.unmanaged == Some(application)
         && state.active_application == Some(application)
     {
@@ -1588,6 +1609,49 @@ fn track_failed(state: &mut TilingState, application: ApplicationId, outcome: Tr
     }
 }
 
+/// The application's real focused window is the only thing that may switch a
+/// workspace on activation. Ignored once another application is frontmost, or
+/// when the answer is unknown (never a guess).
+fn focus_answer(state: &mut TilingState, application: ApplicationId, outcome: FocusOutcome) {
+    state.pending_focus.inflight.remove(&application);
+    let active = state.active_application == Some(application);
+    match outcome {
+        _ if !active => {}
+        FocusOutcome::Resolved(token)
+            if state.windows.get(&token).is_some_and(|w| {
+                w.application == application
+                    && !w.observed.minimized
+                    && !w.is_inactive_tab()
+                    && !w.suspended
+            }) =>
+        {
+            follow_focus(state, token);
+        }
+        // An untracked focused window, or one that is excluded or not adopted:
+        // the application came forward for a window Tiling does not manage.
+        FocusOutcome::Resolved(token) if !state.windows.contains_key(&token) => {
+            state.pending_focus.end_reread_of(application);
+            state.pending_focus.unmanaged = Some(application);
+        }
+        FocusOutcome::Unmanaged => {
+            state.pending_focus.end_reread_of(application);
+            state.pending_focus.unmanaged = Some(application);
+        }
+        // No answer yet (no focused window, an unreadable element or a failed
+        // read, typical right after an unhide): no mark, the actor reads again
+        // on a short backoff.
+        FocusOutcome::Unresolved => {
+            if state.pending_focus.reread.is_none_or(|(held, _)| held != application) {
+                state.pending_focus.reread = Some((application, state.sequence));
+            }
+        }
+        // A tracked window that cannot take the focus (minimized, an inactive
+        // tab, suspended), revoked Accessibility, or a request that never
+        // reached the owner, proves nothing.
+        _ => state.pending_focus.end_reread_of(application),
+    }
+}
+
 fn completion(state: &mut TilingState, result: CompletionResult, fx: &mut Vec<Effect>) {
     match result {
         CompletionResult::Track(application, outcome) => match outcome {
@@ -1614,35 +1678,7 @@ fn completion(state: &mut TilingState, result: CompletionResult, fx: &mut Vec<Ef
                 track_failed(state, application, outcome);
             }
         }
-        // The application's real focused window is the only thing that may
-        // switch a workspace on activation. Ignored once another application is
-        // frontmost, or when the answer is unknown (never a guess).
-        CompletionResult::Focus(application, outcome) => {
-            state.pending_focus.inflight.remove(&application);
-            let active = state.active_application == Some(application);
-            match outcome {
-                _ if !active => {}
-                FocusOutcome::Resolved(token)
-                    if state.windows.get(&token).is_some_and(|w| {
-                        w.application == application
-                            && !w.observed.minimized
-                            && !w.is_inactive_tab()
-                            && !w.suspended
-                    }) =>
-                {
-                    follow_focus(state, token);
-                }
-                // Unresolved, or a window that is excluded or not adopted: the
-                // application came forward for a window Tiling does not manage.
-                FocusOutcome::Resolved(token) if !state.windows.contains_key(&token) => {
-                    state.pending_focus.unmanaged = Some(application);
-                }
-                FocusOutcome::Unresolved => state.pending_focus.unmanaged = Some(application),
-                // A failed read, or a tracked window that cannot take the focus
-                // (minimized, an inactive tab, suspended), proves nothing.
-                _ => {}
-            }
-        }
+        CompletionResult::Focus(application, outcome) => focus_answer(state, application, outcome),
         CompletionResult::Snapshot(token, outcome) => {
             match outcome {
                 SnapshotOutcome::Snapshot(snapshot) => {
