@@ -510,6 +510,17 @@ fn enumeration_failures_degrade_only_their_application() {
         "one failed app never blocks the rest"
     );
     assert_eq!(state.snapshot().failed_apps.len(), 1);
+    assert!(
+        state.startup.transient.contains(&app(1)),
+        "a listing past its deadline is retried on the backoff"
+    );
+    let (state, effects) = step(state, Input::RetryTrack(app(1)));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::Refresh { application, .. } if *application == app(1))),
+        "the retry lists the tracked application again"
+    );
     let (state, _) = step(
         state,
         feed.input(WindowEventKind::EnumerationComplete {
@@ -525,6 +536,28 @@ fn enumeration_failures_degrade_only_their_application() {
         "truncation is per application"
     );
     assert!(state.snapshot().failed_apps.is_empty());
+    assert!(state.startup.transient.is_empty());
+}
+
+#[test]
+fn only_a_deadline_abort_is_retried_on_the_backoff() {
+    let (state, mut feed) = fresh_state();
+    let (state, _) = step(
+        state,
+        feed.input(WindowEventKind::EnumerationAborted {
+            application: app(1),
+            reason: EnumerationAbort::DeadlineExceeded,
+        }),
+    );
+    let (state, _) = step(
+        state,
+        feed.input(WindowEventKind::EnumerationAborted {
+            application: app(1),
+            reason: EnumerationAbort::Cancelled,
+        }),
+    );
+    assert_eq!(state.snapshot().failed_apps.len(), 1);
+    assert!(!state.startup.transient.contains(&app(1)));
 }
 
 #[test]

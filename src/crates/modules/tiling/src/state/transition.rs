@@ -12,9 +12,9 @@ use std::collections::BTreeSet;
 use stache_macos::applications::LifecycleKind;
 use stache_macos::ax::{AxError, AxReading};
 use stache_macos::windows::{
-    ApplicationChange, Capability, DispatchError, FocusOutcome, SnapshotOrigin, SnapshotOutcome,
-    StaleReason, TabBarId, TabBarRead, TrackOutcome, WindowChange, WindowEvent, WindowEventKind,
-    WindowInstance, WindowSnapshot,
+    ApplicationChange, Capability, DispatchError, EnumerationAbort, FocusOutcome, SnapshotOrigin,
+    SnapshotOutcome, StaleReason, TabBarId, TabBarRead, TrackOutcome, WindowChange, WindowEvent,
+    WindowEventKind, WindowInstance, WindowSnapshot,
 };
 use stache_macos::{ApplicationId, DisplayId, DisplayLayout};
 
@@ -570,6 +570,13 @@ fn window_event(state: &mut TilingState, event: WindowEvent, fx: &mut Vec<Effect
             slots::resolve_returns(state, application);
             close_departing(state, application, None);
             state.startup.failed.insert(application);
+            // A slow accessibility interface may answer next time: the actor's
+            // backoff lists it again instead of waiting for an activation.
+            if reason == EnumerationAbort::DeadlineExceeded {
+                state.startup.transient.insert(application);
+            } else {
+                state.startup.transient.remove(&application);
+            }
             state
                 .startup
                 .failure_reasons
