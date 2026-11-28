@@ -540,24 +540,36 @@ fn enumeration_failures_degrade_only_their_application() {
 }
 
 #[test]
-fn only_a_deadline_abort_is_retried_on_the_backoff() {
-    let (state, mut feed) = fresh_state();
-    let (state, _) = step(
-        state,
-        feed.input(WindowEventKind::EnumerationAborted {
-            application: app(1),
-            reason: EnumerationAbort::DeadlineExceeded,
-        }),
-    );
-    let (state, _) = step(
-        state,
-        feed.input(WindowEventKind::EnumerationAborted {
-            application: app(1),
-            reason: EnumerationAbort::Cancelled,
-        }),
-    );
-    assert_eq!(state.snapshot().failed_apps.len(), 1);
-    assert!(!state.startup.transient.contains(&app(1)));
+fn only_a_plausibly_transient_abort_is_retried_on_the_backoff() {
+    use stache_macos::ax::AxError;
+    let cases = [
+        (EnumerationAbort::DeadlineExceeded, true),
+        (EnumerationAbort::Failed(AxError::CannotComplete), true),
+        (EnumerationAbort::Failed(AxError::Other(-1)), true),
+        (EnumerationAbort::Failed(AxError::ApiDisabled), false),
+        (EnumerationAbort::Cancelled, false),
+        (EnumerationAbort::Sealed, false),
+    ];
+    for (reason, transient) in cases {
+        let (state, mut feed) = fresh_state();
+        let (state, _) = step(
+            state,
+            feed.input(WindowEventKind::EnumerationAborted {
+                application: app(1),
+                reason: EnumerationAbort::DeadlineExceeded,
+            }),
+        );
+        let (state, _) = step(
+            state,
+            feed.input(WindowEventKind::EnumerationAborted { application: app(1), reason }),
+        );
+        assert_eq!(state.snapshot().failed_apps.len(), 1, "{reason:?}");
+        assert_eq!(
+            state.startup.transient.contains(&app(1)),
+            transient,
+            "{reason:?}"
+        );
+    }
 }
 
 #[test]

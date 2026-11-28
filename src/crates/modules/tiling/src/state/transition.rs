@@ -570,9 +570,13 @@ fn window_event(state: &mut TilingState, event: WindowEvent, fx: &mut Vec<Effect
             slots::resolve_returns(state, application);
             close_departing(state, application, None);
             state.startup.failed.insert(application);
-            // A slow accessibility interface may answer next time: the actor's
-            // backoff lists it again instead of waiting for an activation.
-            if reason == EnumerationAbort::DeadlineExceeded {
+            // A slow or busy accessibility interface may answer next time: the
+            // actor's backoff lists it again instead of waiting for an activation.
+            if matches!(
+                reason,
+                EnumerationAbort::DeadlineExceeded
+                    | EnumerationAbort::Failed(AxError::CannotComplete | AxError::Other(_))
+            ) {
                 state.startup.transient.insert(application);
             } else {
                 state.startup.transient.remove(&application);
