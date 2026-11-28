@@ -826,7 +826,12 @@ fn a_missed_up_ends_the_gesture_within_about_100_ms_of_the_release() {
 #[test]
 fn a_two_app_split_horizontal_resize_keeps_its_size_and_the_neighbour_adjusts() {
     let (world, buttons) = booted_with_buttons(&[1, 1], layout_config("split_horizontal", 14));
-    let (ghostty, hub) = (world.nodes(0)[0], world.nodes(1)[0]);
+    // The two applications are adopted concurrently, so either may take the
+    // left tile: resize whichever one is on the left.
+    let (mut ghostty, mut hub) = (world.nodes(0)[0], world.nodes(1)[0]);
+    if world.frame_of(ghostty).x > world.frame_of(hub).x {
+        std::mem::swap(&mut ghostty, &mut hub);
+    }
     let nodes = [ghostty, hub];
     let (left, right) = (world.frame_of(ghostty), world.frame_of(hub));
     let to = Rect::new(left.x, left.y, left.width + 250.0, left.height);
