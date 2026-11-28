@@ -1951,3 +1951,141 @@ fn switching_presets_animates_every_time_including_a_retarget_mid_animation() {
     assert!(!world.state.frames.revealed.contains(&w));
     assert!(!world.state.frames.pinned.contains_key(&w));
 }
+
+// ------------------------------------------------- unmanaged-window activation
+
+/// `term` (Terminal) is visible; Browser's only window sits on hidden `files`.
+fn dialog_world() -> (World, WindowInstance, WindowInstance) {
+    let mut world = World::new(
+        Some(serde_json::json!({"workspaces": [
+            {"name": "term", "rules": [{"app_id": "com.term"}]},
+            {"name": "files", "rules": [{"app_id": "com.browser"}]},
+        ]})),
+        false,
+    );
+    world.enable();
+    let term = world.add(3, 1, "shell", 0.0);
+    let files = world.add(2, 1, "browser", 0.0);
+    world.focus(term);
+    world.send(Input::Activated(term.application()));
+    assert!(world.ws("term").visible && !world.ws("files").visible);
+    (world, term, files)
+}
+
+fn focus_read(world: &mut World, application: ApplicationId, outcome: FocusOutcome) {
+    let stamp = world.feed.stamp;
+    world.send(Input::Completion {
+        stamp,
+        result: CompletionResult::Focus(application, outcome),
+    });
+}
+
+/// The browser comes forward for its modal alert (an unresolved focus read);
+/// when the alert closes its focus returns to the window on hidden `files`.
+fn activate_for_dialog(world: &mut World, files: WindowInstance) {
+    let browser = files.application();
+    world.send(Input::Activated(browser));
+    focus_read(world, browser, FocusOutcome::Unresolved);
+    assert_eq!(world.state.pending_focus.unmanaged, Some(browser));
+}
+
+#[test]
+fn a_dialog_activation_never_switches_and_rehides_the_application() {
+    let (mut world, term, files) = dialog_world();
+    activate_for_dialog(&mut world, files);
+    world.focus(files);
+    assert!(world.ws("term").visible, "stays on the current workspace");
+    assert!(!world.ws("files").visible);
+    assert_eq!(world.state.focus.window, Some(term));
+    let requirement = world.requirement();
+    let browser = requirement.app(files.application()).expect("browser");
+    assert!(browser.hide_wanted && browser.rehide, "{browser:?}");
+    // The resolved read of the same focus is refused the same way.
+    focus_read(&mut world, files.application(), FocusOutcome::Resolved(files));
+    assert!(world.ws("term").visible);
+}
+
+#[test]
+fn a_resolved_activation_to_a_hidden_workspace_still_switches() {
+    let (mut world, _, files) = dialog_world();
+    world.send(Input::Activated(files.application()));
+    focus_read(&mut world, files.application(), FocusOutcome::Resolved(files));
+    assert!(world.ws("files").visible && !world.ws("term").visible);
+    assert_eq!(world.state.pending_focus.unmanaged, None);
+}
+
+#[test]
+fn another_activation_ends_the_unmanaged_mark() {
+    let (mut world, term, files) = dialog_world();
+    activate_for_dialog(&mut world, files);
+    world.send(Input::Activated(term.application()));
+    assert_eq!(world.state.pending_focus.unmanaged, None);
+    world.send(Input::Activated(files.application()));
+    world.focus(files);
+    assert!(world.ws("files").visible, "a plain focus switches again");
+}
+
+#[test]
+fn an_intent_ends_the_unmanaged_mark() {
+    let (mut world, _, files) = dialog_world();
+    activate_for_dialog(&mut world, files);
+    world.focus(files);
+    assert!(world.state.pending_focus.rehide);
+    world.intent(Intent::FocusWindow(FocusTarget::Direction(FocusDirection::Next)));
+    assert_eq!(world.state.pending_focus.unmanaged, None);
+    assert!(!world.state.pending_focus.rehide);
+    assert!(!world.requirement().app(files.application()).expect("browser").rehide);
+    world.focus(files);
+    assert!(world.ws("files").visible);
+}
+
+#[test]
+fn a_new_window_ends_the_unmanaged_mark_and_keeps_its_switch() {
+    let (mut world, _, files) = dialog_world();
+    activate_for_dialog(&mut world, files);
+    let fresh = world.feed.token(2, 2);
+    world.focus(fresh);
+    world.add(2, 2, "browser 2", 900.0);
+    assert_eq!(world.state.pending_focus.unmanaged, None);
+    assert_eq!(world.state.focus.window, Some(fresh));
+    assert!(world.ws("files").visible, "today's new-window behavior");
+}
+
+#[test]
+fn a_focus_on_a_visible_workspace_ends_the_unmanaged_mark() {
+    let mut world = World::new(
+        Some(serde_json::json!({"workspaces": [
+            {"name": "term", "rules": [{"app_id": "com.term"}, {"title": "near"}]},
+            {"name": "files", "rules": [{"app_id": "com.browser"}]},
+        ]})),
+        false,
+    );
+    world.enable();
+    let term = world.add(3, 1, "shell", 0.0);
+    let near = world.add(2, 2, "near", 900.0);
+    let far = world.add(2, 1, "browser", 0.0);
+    world.focus(term);
+    world.send(Input::Activated(term.application()));
+    assert_eq!(
+        world.state.windows[&near].desired.workspace,
+        Some(world.ws("term").id)
+    );
+    world.send(Input::Activated(far.application()));
+    focus_read(&mut world, far.application(), FocusOutcome::Unresolved);
+    world.focus(near);
+    assert_eq!(world.state.pending_focus.unmanaged, None);
+    assert_eq!(world.state.focus.window, Some(near));
+    world.focus(far);
+    assert!(world.ws("files").visible, "the mark is gone");
+}
+
+#[test]
+fn termination_ends_the_unmanaged_mark() {
+    let (mut world, _, files) = dialog_world();
+    activate_for_dialog(&mut world, files);
+    world.send(Input::Lifecycle {
+        kind: LifecycleKind::Terminated,
+        info: info(2, "com.browser", "Browser"),
+    });
+    assert_eq!(world.state.pending_focus.unmanaged, None);
+}

@@ -520,7 +520,7 @@ impl Ledger {
         for app in &requirement.apps {
             // Finder without a tracked window hosts the desktop: it is shown.
             let needed = !app.needed_by.is_empty() || app.host;
-            if needed {
+            if needed || app.rehide {
                 self.suppressed.remove(&app.application);
             }
             // A record that proves wrong against the observed visibility is

@@ -48,6 +48,7 @@ pub fn entry(application: ApplicationId, needed: bool, externally_hidden: bool) 
         hide_wanted: !needed,
         externally_hidden,
         host: false,
+        rehide: false,
     }
 }
 
@@ -154,6 +155,23 @@ fn an_external_show_relinquishes_and_blocks_a_rehide_until_needed_again() {
 }
 
 #[test]
+fn a_rehide_drops_the_external_show_suppression_and_hides_again() {
+    let (mut ledger, a) = (Ledger::default(), app(1));
+    let _ = plan(&mut ledger, vec![entry(a, false, false)]);
+    ledger.apply(Report::Hide(a, HideEvidence::Sent));
+    ledger.observe(a, Observation::Hidden);
+    ledger.observe(a, Observation::Shown);
+    assert!(ledger.is_suppressed(a));
+    assert!(plan(&mut ledger, vec![entry(a, false, false)]).is_empty());
+    let rehide = AppVisibility {
+        rehide: true,
+        ..entry(a, false, false)
+    };
+    assert_eq!(plan(&mut ledger, vec![rehide]), vec![Planned::Hide(a)]);
+    assert!(!ledger.is_suppressed(a));
+}
+
+#[test]
 fn a_needed_application_is_never_hidden_even_shared_across_displays_and_inactive_workspaces() {
     let (mut ledger, a) = (Ledger::default(), app(1));
     let shared = AppVisibility {
@@ -164,6 +182,7 @@ fn a_needed_application_is_never_hidden_even_shared_across_displays_and_inactive
         hide_wanted: false,
         externally_hidden: false,
         host: false,
+        rehide: false,
     };
     assert!(plan(&mut ledger, vec![shared]).is_empty());
     assert!(ledger.owned().is_empty());

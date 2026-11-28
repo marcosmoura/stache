@@ -940,6 +940,31 @@ pub struct PendingFocus {
     /// The frontmost one is not hidden meanwhile: the answer may make its
     /// workspace the visible one, and a hide would take the system focus away.
     pub inflight: BTreeSet<ApplicationId>,
+    /// The active application came to the front for a window Tiling does not
+    /// manage (a dialog or alert): its focused-window read resolved to no
+    /// tracked window. While it holds, a focus of one of its existing windows on
+    /// a hidden workspace never switches; the application is hidden again
+    /// instead. Ends on another activation, any intent, a focus on a visible
+    /// workspace, a newly adopted window of it, or its termination.
+    pub unmanaged: Option<ApplicationId>,
+    /// A focus was refused under [`Self::unmanaged`]: the application's
+    /// "shown outside Stache" suppression is dropped so the planner hides it.
+    pub rehide: bool,
+}
+
+impl PendingFocus {
+    /// Ends the unmanaged-front mark (and its re-hide request).
+    pub(crate) const fn end_unmanaged(&mut self) {
+        self.unmanaged = None;
+        self.rehide = false;
+    }
+
+    /// Ends the mark only when it belongs to `application`.
+    pub(crate) fn end_unmanaged_of(&mut self, application: ApplicationId) {
+        if self.unmanaged == Some(application) {
+            self.end_unmanaged();
+        }
+    }
 }
 
 /// Transitions a buffered focus notification stays valid for.

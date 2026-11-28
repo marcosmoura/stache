@@ -236,6 +236,8 @@ pub fn reconcile(
 // -------------------------------------------------------- visibility needs
 
 /// What one application needs, aggregated over every visible workspace.
+// Independent facts about one application, not a state machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppVisibility {
     /// The exact application instance.
@@ -254,6 +256,10 @@ pub struct AppVisibility {
     /// Finder without a tracked window: kept shown as the desktop host,
     /// because macOS does not hide the last visible regular application.
     pub host: bool,
+    /// The application came forward for an unmanaged window and then focused
+    /// one of its windows on a hidden workspace: a "shown outside Stache"
+    /// suppression is dropped so it is hidden again.
+    pub rehide: bool,
 }
 
 /// Why isolation is only partial.
@@ -377,6 +383,8 @@ pub fn visibility_requirement(state: &TilingState) -> VisibilityRequirement {
             needed_by,
             inactive_in: inactive,
             host: false,
+            rehide: state.pending_focus.rehide
+                && state.pending_focus.unmanaged == Some(application),
         });
     }
     for application in finders(state) {
@@ -393,6 +401,7 @@ pub fn visibility_requirement(state: &TilingState) -> VisibilityRequirement {
                 hide_wanted: false,
                 externally_hidden: state.apps.get(&application).is_some_and(|app| app.hidden),
                 host: true,
+                rehide: false,
             }),
         }
     }
@@ -408,6 +417,7 @@ pub fn visibility_requirement(state: &TilingState) -> VisibilityRequirement {
             hide_wanted: false,
             externally_hidden: state.apps.get(&application).is_some_and(|app| app.hidden),
             host: true,
+            rehide: false,
         });
     }
     if out.desktop_host.is_none() {
