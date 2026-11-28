@@ -766,6 +766,28 @@ fn no_screens_is_incomplete_and_keeps_workspaces_hotplug_moves_and_restores() {
 }
 
 #[test]
+fn only_the_applied_layout_is_unchanged() {
+    let state = TilingState::new("");
+    let one = one_display();
+    assert!(!state.displays_unchanged(&one), "no layout is known yet");
+    let (state, _) = fresh_state();
+    assert!(state.displays_unchanged(&one));
+    let two = stache_macos::DisplayLayout::new(vec![
+        display(1, true, Some(60.0), 0.0),
+        display(2, false, Some(120.0), 1920.0),
+    ]);
+    assert!(!state.displays_unchanged(&two));
+    let (state, _) = step(
+        state,
+        Input::Displays(Arc::new(stache_macos::DisplayLayout::new(Vec::new()))),
+    );
+    assert!(
+        !state.displays_unchanged(&one),
+        "the last layout returning after no screens is applied again"
+    );
+}
+
+#[test]
 fn every_screen_gets_a_workspace_and_exactly_one_is_visible() {
     let (state, _) = fresh_state();
     let two = Arc::new(stache_macos::DisplayLayout::new(vec![

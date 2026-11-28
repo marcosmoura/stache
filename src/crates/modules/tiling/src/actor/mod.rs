@@ -1074,6 +1074,11 @@ impl Engine {
 
     /// Applies one input; `false` when the actor halted.
     fn apply(&mut self, input: Input, now: Instant) -> bool {
+        if let (Input::Displays(layout), Some(state)) = (&input, &self.state)
+            && state.displays_unchanged(layout)
+        {
+            return true;
+        }
         let retime = matches!(input, Input::Displays(_));
         // A switch (intent or native activation) retries abandoned hides. A
         // focus refused because its workspace is inactive is no switch: it

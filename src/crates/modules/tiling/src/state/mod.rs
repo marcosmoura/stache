@@ -1149,6 +1149,14 @@ impl TilingState {
     #[must_use]
     pub fn is_tombstoned(&self, token: WindowInstance) -> bool { self.tombstones.contains(&token) }
 
+    /// Whether `layout` is the one already applied, so it changes nothing.
+    /// macOS repeats its screen-parameter notification many times a second
+    /// while a display's HDR headroom follows the brightness.
+    #[must_use]
+    pub fn displays_unchanged(&self, layout: &DisplayLayout) -> bool {
+        self.screens_known && !self.no_screens && self.layout == *layout
+    }
+
     /// The phase derived from the current facts.
     #[must_use]
     pub fn phase(&self) -> Phase {
