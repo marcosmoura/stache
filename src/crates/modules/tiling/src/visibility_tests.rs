@@ -225,6 +225,31 @@ fn an_uncertain_hide_stays_pending_possible_and_is_never_cleared_by_time() {
 }
 
 #[test]
+fn a_retried_hide_that_lands_drops_the_earlier_uncertainty() {
+    for landed in [HideEvidence::Confirmed, HideEvidence::Sent] {
+        let (mut ledger, a) = (Ledger::default(), app(1));
+        let _ = plan(&mut ledger, vec![entry(a, false, false)]);
+        ledger.apply(Report::Hide(a, HideEvidence::Possible("lost".to_owned())));
+        assert_eq!(ledger.owned()[0].reason.as_deref(), Some("lost"));
+        let mut resent = false;
+        for step in 0..80_u32 {
+            let now = base() + Duration::from_millis(100) * step;
+            if !plan_at(&mut ledger, vec![entry(a, false, false)], now).is_empty() {
+                resent = true;
+                if landed == HideEvidence::Sent {
+                    ledger.observe(a, Observation::Hidden);
+                }
+                ledger.apply(Report::Hide(a, landed.clone()));
+                break;
+            }
+        }
+        assert!(resent, "the uncertain hide is re-sent");
+        assert_eq!(ledger.ownership(a), Some(Ownership::Confirmed), "{landed:?}");
+        assert_eq!(ledger.owned()[0].reason, None, "{landed:?}");
+    }
+}
+
+#[test]
 fn a_show_while_a_hide_may_have_landed_is_ambiguous_and_never_a_restore_candidate() {
     let (mut ledger, a) = (Ledger::default(), app(1));
     let _ = plan(&mut ledger, vec![entry(a, false, false)]);

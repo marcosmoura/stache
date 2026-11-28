@@ -362,6 +362,15 @@ impl Entry {
     }
 
     const fn ours_unhiding(&self) -> bool { self.unhide_inflight || self.unhide_sent }
+
+    /// Our hide landed: an earlier attempt's uncertainty or abandon no longer
+    /// describes the application.
+    fn landed(&mut self) {
+        self.reason = None;
+        self.abandoned = false;
+        self.hide_attempts = 0;
+        self.wait_since = None;
+    }
 }
 
 /// What a hide attempt proved.
@@ -833,6 +842,7 @@ impl Ledger {
             HideEvidence::Confirmed => {
                 entry.ownership = Ownership::Confirmed;
                 entry.read_hidden = !shown_seen;
+                entry.landed();
             }
             HideEvidence::Sent | HideEvidence::Possible(_) => {
                 let reason = match &evidence {
@@ -848,6 +858,7 @@ impl Ledger {
                     self.note(message);
                 } else if hidden_seen {
                     entry.ownership = Ownership::Confirmed;
+                    entry.landed();
                 } else if let Some(reason) = reason {
                     entry.ownership = Ownership::PendingPossible;
                     entry.reason = Some(reason);
