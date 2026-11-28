@@ -34,6 +34,14 @@ pub struct Diag {
     kept_last: std::cell::Cell<Option<ApplicationId>>,
 }
 
+/// A display held back only until the host's topology catches up.
+const fn waits_for_host(reason: NoFrameReason) -> bool {
+    matches!(
+        reason,
+        NoFrameReason::HostTopologyAbsent | NoFrameReason::StaleHostPresence
+    )
+}
+
 /// `Name (bundle.id)` of a known application.
 fn label(state: &TilingState, application: ApplicationId) -> String {
     state.apps.get(&application).map_or_else(
@@ -110,6 +118,45 @@ impl Diag {
                 logger.debug(format!("tiling: display layout {layout:?}"));
             }
             _ => {}
+        }
+    }
+
+    /// Logs displays that stopped or resumed producing frames.
+    fn no_frame_changes(&mut self, state: &TilingState, logger: &ScopedLogger) {
+        if self.no_frame != state.frames.no_frame {
+            let name = |display: DisplayId| {
+                state
+                    .screens
+                    .iter()
+                    .find(|screen| screen.id == display)
+                    .and_then(|screen| screen.name.clone())
+                    .unwrap_or_else(|| format!("screen-{}", display.raw()))
+            };
+            for (display, reason) in &state.frames.no_frame {
+                if self.no_frame.get(display) != Some(reason) {
+                    let line = format!("tiling: no frames on {}: {reason:?}", name(*display));
+                    // Waiting for the host's topology after a display change
+                    // is routine and usually lasts a moment.
+                    if waits_for_host(*reason) {
+                        logger.debug(line);
+                    } else {
+                        logger.warn(line);
+                    }
+                }
+            }
+            for (display, reason) in &self.no_frame {
+                if !state.frames.no_frame.contains_key(display)
+                    && state.screens.iter().any(|screen| screen.id == *display)
+                {
+                    let line = format!("tiling: frames on {} resumed", name(*display));
+                    if waits_for_host(*reason) {
+                        logger.debug(line);
+                    } else {
+                        logger.info(line);
+                    }
+                }
+            }
+            self.no_frame.clone_from(&state.frames.no_frame);
         }
     }
 
@@ -341,20 +388,7 @@ impl Diag {
             ));
         }
         self.truncated.clone_from(&state.startup.truncated);
-        if self.no_frame != state.frames.no_frame {
-            for (display, reason) in &state.frames.no_frame {
-                if self.no_frame.get(display) != Some(reason) {
-                    let name = state
-                        .screens
-                        .iter()
-                        .find(|screen| screen.id == *display)
-                        .and_then(|screen| screen.name.clone())
-                        .unwrap_or_else(|| format!("screen-{}", display.raw()));
-                    logger.warn(format!("tiling: no frames on {name}: {reason:?}"));
-                }
-            }
-            self.no_frame.clone_from(&state.frames.no_frame);
-        }
+        self.no_frame_changes(state, &logger);
         if let Some(record) = state.last_intent()
             && record.sequence != self.intent_sequence
         {
@@ -442,7 +476,12 @@ mod tests {
     struct Lines(Mutex<Vec<String>>);
 
     impl Logger for Lines {
-        fn log(&self, record: LogRecord) { self.0.lock().expect("lines").push(record.message); }
+        fn log(&self, record: LogRecord) {
+            self.0
+                .lock()
+                .expect("lines")
+                .push(format!("{} {}", record.level, record.message));
+        }
     }
 
     fn diag() -> (Diag, Arc<Lines>) {
@@ -480,7 +519,11 @@ mod tests {
         });
         diag.observe(&state);
         let lines = lines.0.lock().expect("lines").clone();
-        assert!(lines.iter().any(|line| line == "tiling: A (com.a) terminated while excluded"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "info tiling: A (com.a) terminated while excluded")
+        );
         assert!(!lines.iter().any(|line| line.contains("recovered")), "{lines:?}");
     }
 
@@ -495,8 +538,42 @@ mod tests {
         diag.observe(&state);
         let lines = lines.0.lock().expect("lines").clone();
         assert!(
-            lines.iter().any(|line| line == "tiling: A (com.a) recovered"),
+            lines.iter().any(|line| line == "info tiling: A (com.a) recovered"),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn a_display_waiting_for_the_host_is_debug_and_its_resume_is_logged() {
+        use crate::geometry::GeometryError;
+        let mut feed = Feed::new(1);
+        let mut state = ready("", &[info(1, "com.a", "A")], &mut feed);
+        let display = state.screens[0].id;
+        let (mut diag, lines) = diag();
+        diag.observe(&state);
+        state.frames.no_frame.insert(display, NoFrameReason::HostTopologyAbsent);
+        diag.observe(&state);
+        state.frames.no_frame.clear();
+        diag.observe(&state);
+        state
+            .frames
+            .no_frame
+            .insert(display, NoFrameReason::Geometry(GeometryError::NoUsableArea));
+        diag.observe(&state);
+        state.frames.no_frame.clear();
+        diag.observe(&state);
+        let lines = lines.0.lock().expect("lines").clone();
+        let name = state.screens[0]
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("screen-{}", display.raw()));
+        let expected = [
+            format!("debug tiling: no frames on {name}: HostTopologyAbsent"),
+            format!("debug tiling: frames on {name} resumed"),
+            format!("warn tiling: no frames on {name}: Geometry(NoUsableArea)"),
+            format!("info tiling: frames on {name} resumed"),
+        ];
+        let frames: Vec<&String> = lines.iter().filter(|line| line.contains("frames on")).collect();
+        assert_eq!(frames, expected.iter().collect::<Vec<_>>(), "{lines:?}");
     }
 }
