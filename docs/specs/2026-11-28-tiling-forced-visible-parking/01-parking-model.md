@@ -6,29 +6,38 @@ status: draft
 
 ## Scope
 
-The pure state for parking: no effects yet. This part covers the trigger, the parked set, park geometry, and keeping park frames out of the user-frame logic. Files: `workspaces.rs` (`AppVisibility` gains `forced: Option<ForcedTrigger>`), a new `parking.rs` (pure geometry and the set computation), `state/mod.rs` (`ParkRecord` per window), `state/frames.rs` (`observe_growth`, `note_user_span`, `force_deviating`, `reset_externals`, echoes), `state/drag.rs` (gesture capture), and `visibility.rs` (expose suppression or ambiguity per application to the requirement, read only).
+Pure state only, with no effects. Covers the trigger, the parked set, `home`, park geometry and isolation from user-frame logic. Files: `workspaces.rs` (`AppVisibility` gains `forced: Option<ForcedTrigger>` and `restore_pending: bool`), a new `parking.rs` (geometry, set computation), `state/mod.rs` (`ParkRecord` per window), `state/frames.rs` (`observe_growth`, `note_user_span`, `force_deviating`, `reset_externals`, echoes), `state/drag.rs` (gesture capture), and `visibility.rs` (a read-only per-application ledger fact).
 
 ## Requirements
 
-1. `ForcedTrigger::{UnmanagedFront, ShownOutside, Ambiguous, ObservedShown}` is computed per application exactly as overview decision 1 specifies. The ledger facts reach the pure state through a read-only snapshot that is passed in, so the requirement function stays pure.
-2. `parked_set(state) -> BTreeMap<WindowInstance, ParkTarget>` lists only tracked, managed, non-minimized, non-fullscreen, non-tab-inactive, non-suspended windows of forced applications whose workspace is not visible. It never lists untracked or unmanaged windows.
-3. The end conditions of decision 2 remove a window. Leaving the trigger alone does not.
-4. `park_frame(window_frame, display, all_displays) -> Rect` implements decision 3: the bottom-right corner with a 1 point sliver, the opposite corner when another display adjoins, and the size kept. `park_accepted(readback, displays)` applies the 48 point overlap tolerance.
-5. While a `ParkRecord` exists, and for the settle echoes of its restore, observed frames never feed `observe_growth`, external move or resize detection, drag capture or ratios. Each one absorbed increments `diagnostics.park_echoes_ignored`.
-6. `desired_frames` is unchanged for parked windows. The floating frame and ratios are untouched.
+1. `ForcedTrigger::{UnmanagedFront, ShownOutside, Ambiguous, ObservedShown}` follows overview decision 1. The ledger facts come in as a read-only `BTreeMap<ApplicationId, LedgerFact>`. Each fact includes whether a hide is pending, waiting for confirmation, or planned this turn, so the requirement stays pure. (c) is false whenever any of those holds.
+2. No trigger applies while the application is active and `pending_focus.inflight` is set (option A).
+3. `parked_set(state) -> BTreeMap<WindowInstance, ParkTarget>` lists only the windows decision 1 allows. It never lists untracked or unmanaged windows.
+4. `ParkRecord { park, home, attempt, failed }`. `home` is captured from the last observed non-park frame before the first park write, and it is never updated from a park echo.
+5. End conditions follow decision 2. A reload keeps records. A window that becomes needed mid-park stays parked, and while it is parked it does not count toward `InactiveWindowsStayVisible`.
+6. `park_frame(window_frame, display, all_displays) -> Rect` and `park_accepted(readback, displays) -> bool` follow decision 3. The display fallback never picks a disconnected display.
+7. Isolation follows decision 5. Each absorbed echo increments `diagnostics.park_echoes_ignored`. The planner's first reveal write after a restore is ordinary.
+8. `desired_frames` is unchanged. `floating`, `pinned` and ratios are never written by parking.
 
 ## Acceptance criteria
 
-- [ ] Pure tests for the trigger: each of the four triggers on, the mark without `active_application`, an application needed on a visible workspace (never forced), and the host Finder (never forced).
-- [ ] Pure tests for the set: a dialog (unmanaged) is excluded, a minimized window is excluded, and a window on a visible workspace is excluded.
-- [ ] End-condition tests: hidden observation, workspace revealed, window moved to a visible workspace, close, termination, disable. The mark ending while the application is visible keeps the window parked.
-- [ ] Geometry tests: one display, two side by side (the corner flips away from the neighbour), two stacked, mismatched heights, and a clamped readback inside and outside the tolerance.
-- [ ] Isolation tests: a parked read larger than the target leaves `minimum.inferred` unchanged, no `UserResize` or external deviation is recorded, a drag down over a parked window starts no gesture, and ratios and the floating frame are unchanged.
+- [ ] Trigger tests:
+  - each of the four triggers on;
+  - the mark without `active_application`;
+  - a needed application and the host Finder are never forced;
+  - **a plain workspace switch** (hide planned this turn, then during the confirmation wait) is never forced through (c);
+  - an active application with a focus read in flight is never forced;
+  - an abandoned hide while the application reads shown is forced through (c).
+- [ ] Set tests: a dialog (unmanaged), a minimized window and a window on a visible workspace are excluded.
+- [ ] End-condition tests: hidden observation, workspace revealed, moved to a visible workspace, close, termination. A reload keeps records, but a removed workspace releases its windows. The mark ending while the application is visible keeps the windows parked. Becoming needed keeps them parked, and the conflict is not counted.
+- [ ] `home` tests: captured before the first park, unchanged by park echoes and clamped readbacks.
+- [ ] Geometry tests (pure): one display, two side by side (the corner flips away from the neighbour), two stacked, mismatched heights, a missing workspace screen (falls back, never to a gone display), and `park_accepted` inside and outside the tolerance. The fake arena does not clamp, so clamping is tested only here.
+- [ ] Isolation tests: a parked read larger than the target leaves `minimum.inferred` unchanged. No `UserResize` or external deviation is recorded. A drag over a parked window starts no gesture. Ratios, `floating` and `pinned` are unchanged. Restore echoes are absorbed, while the following planner reveal write is treated as a normal plan.
 
 ## Tests
 
-Pure tests in `pure_tests/parking.rs`, plus state tests in `state/workspace_tests.rs` using the existing world builder.
+Pure tests in `pure_tests/parking.rs`, and state tests in `state/workspace_tests.rs` with the existing world builder.
 
 ## Notes
 
-- Keep the snapshot of ledger facts small: a `BTreeMap<ApplicationId, LedgerFact>`. Do not move ledger logic into the state.
+- Keep `LedgerFact` small. Ledger logic stays in `visibility.rs`.

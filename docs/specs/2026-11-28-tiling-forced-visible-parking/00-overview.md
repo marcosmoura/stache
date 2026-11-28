@@ -39,50 +39,73 @@ This spec revises the 2026-11-26 non-goal "never move windows off-screen to hide
 
 ## Decisions
 
-1. **Trigger (per application, recomputed every transition).** An application is _forced visible_ when the requirement wants it hidden or not needed (`needed_by` is empty, `host` is false), it has windows in `inactive_in`, and Tiling knows it is on screen against that wish. That is one of:
-   - (a) `pending_focus.unmanaged == Some(app)` and `active_application == Some(app)`;
-   - (b) the ledger holds a "shown outside Stache" suppression for it, or an `Ambiguous` record while it reads visible;
-   - (c) the ledger saw it shown (`externally_hidden == false`) while `hide_wanted` was true and a hide of ours is not in flight.
+Coordinates are AX global points with a top-left origin (y grows down). "Bottom-right" means `(maxX, maxY)` of a display's full bounds.
 
-   The parked set is that application's tracked, managed, non-minimized windows whose `desired.workspace` is not visible. Its windows on visible workspaces (there are none by definition here) and its untracked or unmanaged windows (the dialog) are never touched.
+1. **Trigger (per application, recomputed every transition).** An application is _forced visible_ when the requirement does not need it (`needed_by` is empty, `host` is false), it has windows in `inactive_in`, and Tiling knows it is on screen against that wish. That is one of:
+   - (a) `pending_focus.unmanaged == Some(app)` and `active_application == Some(app)`. This covers the case the ledger cannot: an application Tiling never hid has no ledger record, so (b) cannot see it.
+   - (b) the ledger holds a "shown outside Stache" suppression for it, or an `Ambiguous` record while it reads visible.
+   - (c) it reads shown (`externally_hidden == false`) while `hide_wanted` is true, **and the ledger holds no hide work for it**: no `PendingIssued`/`PendingPossible` record, no confirmation wait (`CONFIRMATION_TIMEOUT`, 1 s), and no hide planned by this turn's `reconcile_visibility`. The actor runs `reconcile_visibility` after the pure transition, so the transition alone cannot tell a planned hide apart. The actor therefore passes the ledger fact in, and computes (c) only after the plan of that turn is known. In practice (c) means an abandoned hide, or a visible application with no ledger record. A plain workspace switch never meets (c).
 
-2. **End conditions.** A window leaves the parked set (is _released_) when any of these holds: the application is hidden again (hidden observation, or our hide confirmed); its workspace becomes visible; the window is moved to a visible workspace; it is closed, minimized, untracked or becomes unmanaged; the application terminates; Tiling is disabled, sealed or reloaded. Leaving the trigger (the mark ends and nothing else holds) while the application is still visible does not release on its own. The windows stay parked until one of the conditions above, because releasing them would show them over the current workspace.
-3. **Park geometry.** The park position is computed per window from the display its workspace lives on (`workspace.screen`), falling back to the display under the window's last frame. The window keeps its current size and is placed so that its top-left corner is at the bottom-right corner of that display's full bounds, minus a 1 point sliver (`x = maxX - 1`, `y = maxY - 1`). That is AeroSpace's corner, chosen because macOS keeps at least part of a window on some display. If the corner lies on the boundary with another display, the opposite corner is used (bottom-left: `x = minX - width + 1`) so the window never lands on a neighbour. When the read-back frame differs because macOS clamped it (it pulls title bars on screen), the clamped frame is accepted as parked if less than `PARK_SLIVER_MAX` (48 points) of each axis overlaps any display's visible frame. Otherwise the park counts as failed (decision 8). The size is never changed, so minimum sizes do not matter. The geometry is a pure function, tested against one display, two side by side, two stacked, and mismatched heights.
-4. **Isolation from user-frame logic.** A parked window has a `parked` record holding its park frame. While it is parked, and for its settle echoes after it is released, its observed frames are not user input: they are skipped by `observe_growth` (no inferred minimum), by external-move and resize detection (`note_user_span`, `force_deviating`, `reset_externals`), by passive drag gesture capture, and by workspace ratios. The planner's desired frame for the window stays its tiled target or remembered floating frame. Parking never overwrites `floating` frames or ratios. Park reads are absorbed as echoes and counted.
-5. **Restore ordering.** Each case is ordered so that the window is never seen at the corner and never seen on the wrong workspace:
-   - Application hidden again: the restore write (target frame) is issued after the hide is confirmed, while the application is hidden. AX writes to hidden applications work and never unhide (as in the 2026-11-26 display relayout). The window is back in place before any later reveal.
-   - Workspace becomes visible: the restore write is issued before the application is unhidden. If the application is already visible (forced), the restore write is part of the same transition as the switch and goes out before any other write of that switch.
-   - The unhide that the reveal would normally send waits until the restore writes are acknowledged, or until the existing frame-write deadline times out. The application is never unhidden over a parked window.
-6. **Instant.** Park and restore writes are never animated. They are direct writes, `corrective`, and they bypass the animation decision and `animation_fallback`. A park cancels any in-flight animation of that window.
-7. **Diagnostics.** `tiling query status` gets one line per parked application, `parked: <name> (<bundle id>): <n> windows; <trigger>; since <ms> ms`, and a counter line, `parking: parks <n>, restores <n>, failed <n>, clamped <n>`. JSON gets an additive `parking` object: `{active: [{application, name, bundleId, windows, trigger, sinceMs}], parks, restores, failed, clamped}`, with `trigger` being one of `unmanagedFront` | `shownOutside` | `ambiguous` | `observedShown`. Debug log lines carry `[t+<ms>ms]`: `park <app>: <n> windows (<trigger>)`, `restore <app>: <n> windows (<cause>)`.
-8. **A failed park.** If the write is rejected or times out, or the readback is outside the sliver tolerance, the window is retried once in the same transition. After that it is left where it is, marked `failed` in status with the AX reason, and a hide of the application is requested as today (the existing ledger path, the suppression dropped for that application). Failure never blocks the restore of the application's other windows or other applications. A failed restore uses the existing frame-write retry. Its window stays out of borders until a restore lands.
-9. **Borders.** The border model gets the reserved `parked: &BTreeSet<WindowInstance>` input. A parked window, or one whose restore has not been acknowledged, is never bordered, and an existing overlay is removed in the same batch as the park write. The module doc paragraph is updated to say that the input exists and that the snapshot-animation spec reuses it.
-10. **Honest limit.** macOS unhides the whole application before Tiling hears about it. Between the unhide (`.847` in the log) and the park write being applied, the hidden workspace's windows are visible: one notification hop plus one AX write round trip, expected to be tens of milliseconds and longer for a busy application. The 2.3 s exposure shrinks to that latency. It does not reach zero. The blink after Cancel goes away, because the windows hidden again are already parked.
+   **Activation never forces (option A).** While the application is active and its focus read is in flight (`pending_focus.inflight`), it is not forced by any trigger. Today `focus_undecided` already makes `hide_wanted` false (workspaces.rs `focus_undecided`), `observe_shown` sets the suppression before the transition (actor/mod.rs, `observe_visibility`), and `follow_focus`/`on_focused` switch to the window's workspace. The answer decides. A resolved focus on a hidden workspace switches as today, with no park. `Unresolved` or an untracked window sets the unmanaged mark, and (a) parks in that same transition. So Cmd-Tab and Dock clicks never park. An application shown **without** activation (`open -g`, AppleScript, another application unhiding it) meets (b) or (c) and parks.
+
+   The parked set is that application's tracked, managed, non-minimized, non-fullscreen, non-tab-inactive, non-suspended windows whose `desired.workspace` is not visible. Untracked or unmanaged windows (the dialog) are never touched.
+
+2. **End conditions.** A window is _released_ (its restore is planned) when: its application is hidden again (hidden observation, or our hide confirmed); its workspace becomes visible; it is moved to a visible workspace; it is closed, minimized, untracked or becomes unmanaged; the application terminates; Tiling stops (part 03). A reload is not an end condition: parked records survive it, and a window whose workspace was removed or became visible by the reload is released by the rules above. Leaving the trigger while the application stays visible does not release, because releasing would show the windows over the current workspace.
+   - **Mark ends with parked windows** (for example a click on another application): the application's suppression is dropped and it is hidden (today's rehide). The restore follows the hide.
+   - **Application becomes needed while parked** (one of its windows moves to, or opens on, a visible workspace): the parked windows stay parked until their workspace is revealed. Its `InactiveWindowsStayVisible` conflict is not counted for windows that are parked.
+
+3. **Park geometry.** Per window, the display is its workspace's `screen` if that display is connected, else the display under `home` (decision 4), else the main display. Never a display that is gone. The size is kept. The top-left corner goes to `(maxX - 1, maxY - 1)`. If another display adjoins that corner, the bottom-left corner is used instead (`x = minX - width + 1`, `y = maxY - 1`) so the window never lands on a neighbour. macOS clamps windows back on screen, so a read-back frame counts as parked (`park_accepted`) when less than `PARK_SLIVER_MAX` (48 points) of each axis overlaps any display's visible frame. Otherwise the park failed (decision 8). Pure function, tested with one display, two side by side, two stacked and mismatched heights.
+
+4. **Home frame.** `ParkRecord { park: Rect, home: Rect, attempt, failed }`. `home` is the last observed frame of the window that is not a park frame, captured before the first park write. A restore writes `home`. `desired_frames` plans only visible and relayout workspaces, and floating windows have no remembered frame (`pinned` is one-shot), so `home` is the only restore target. After the reveal, the ordinary plan corrects a tiled window to its slot. A floating window keeps `home`.
+
+5. **Isolation.** While a `ParkRecord` exists, and for the settle echoes of the restore write, observed frames are not user input. They are skipped by `observe_growth`, `note_user_span`, `force_deviating`, `reset_externals`, passive drag capture and ratios, and do not update `home`. The planner's first reveal write after a restore is an ordinary plan with ordinary echoes, not a user span. Parking never writes `floating`, `pinned` or ratios.
+
+6. **Restore ordering.** The window is never seen at the corner and never on the wrong workspace:
+   - Hidden again: the restore is written after the hide is confirmed, while the application is hidden. AX writes to hidden applications work and never unhide (2026-11-26 display relayout).
+   - Workspace revealed while the application is hidden: `AppVisibility.restore_pending` is set, and the ledger's `plan` does not unhide while it is set. The focus intent's unhide (`execute_focus`) honours the same flag. The wait ends when every restore write is acknowledged, or after `FRAME_PLAN_DEADLINE` (2 s).
+   - Workspace revealed while the application is forced visible: the restore writes are queued first in the application's write lane (actor/lanes.rs) in the same transition. There is no ordering across applications, and none is needed.
+
+7. **Own write path.** Park and restore writes are direct, `corrective`, never animated, and skip `animation_fallback`. Their attempt lives in `ParkRecord.attempt` and never touches `records.attempt`. They bypass the planner's gates: in-flight cancellation, the drag early return, the unsettled skip, the hidden-application skip (an external Cmd-H must not block a restore) and the `MAX_IN_FLIGHT_FRAMES` cap. A park write supersedes an in-flight animation of that window.
+
+8. **Failed park.** A rejected or timed-out write, or a readback outside `park_accepted`, is retried once in the same transition. Then the window stays where it is, marked `failed` with the AX reason. While the unmanaged mark holds, nothing else happens. The hide is requested once the mark ends, through the rehide path. An application whose hide was abandoned is not requested again; only `rearm_abandoned` re-arms it. Failure never blocks other windows or applications. A failed restore uses the same one retry; its window stays out of borders until a restore lands.
+
+9. **Display changes.** `note_display_change` marks every workspace for relayout, and `plan_and_issue` writes hidden-workspace windows. The hidden-application skip does not cover a forced-visible application. Rule: a display change never writes a layout frame to a parked window. In the same transition the window is parked again against its workspace's new screen (decision 3 fallback), and `home` becomes the relayout target.
+
+10. **Lifecycle.** Stop runs one actor turn before quiesce and seal that writes `home` to every parked window through the same path. Teardown waits for those writes inside the frame-drain stage's budget; an unanswered one is a stop note, never owed. On start, a tracked window whose frame passes `park_accepted` at a display corner is _stranded_. A tiled one is planned normally; a floating one gets default positioning once, on reveal. Remaining limit: a crash with Tiling then left disabled, or an application relaunched while parked (frame autosave keeps the corner), can leave windows at a corner. Window ▸ Move & Resize, or Zoom, brings them back.
+
+11. **Diagnostics.** `tiling query status`: one line per parked application, `parked: <name> (<bundle id>): <n> windows; <trigger>; since <ms> ms`, and `parking: parks <n>, restores <n>, failed <n>, clamped <n>, echoes ignored <n>`. JSON adds `parking: {active: [{application, name, bundleId, windows, trigger, sinceMs}], parks, restores, failed, clamped, echoesIgnored}`, `trigger` one of `unmanagedFront` | `shownOutside` | `ambiguous` | `observedShown`. Debug log lines with `[t+<ms>ms]`: `park <app>: <n> windows (<trigger>)`, `restore <app>: <n> windows (<cause>)`, `park failed <app>: <window> (<reason>)`.
+
+12. **Borders.** The reserved `parked` input is filled by `TilingState.restore_pending`: windows on a now-visible workspace whose restore is unacknowledged or failed are not bordered (part 04). Parked windows sit on hidden workspaces, which `border_model` never borders.
+
+13. **Honest limit.** macOS unhides the whole application before Tiling hears about it. The exposure is the unhide notification, plus the focus read (the activation decides first, decision 1), plus one AX write. That is tens of milliseconds, more for a busy application. The 2.3 s exposure shrinks to that, never to zero. The blink after Cancel goes away, because the windows hidden again are already parked.
 
 ## Parts
 
-| Part                         | Summary                                                                  | Status |
-| ---------------------------- | ------------------------------------------------------------------------ | ------ |
-| [01](01-parking-model.md)    | Pure trigger, parked set, park geometry, isolation from user-frame logic | draft  |
-| [02](02-park-and-restore.md) | Park/restore effects, ordering against hide/unhide, failures, status     | draft  |
-| [03](03-borders-and-docs.md) | Borders `parked` input, feature docs, native check                       | draft  |
+| Part                               | Summary                                                                      | Status |
+| ---------------------------------- | ---------------------------------------------------------------------------- | ------ |
+| [01](01-parking-model.md)          | Pure trigger, parked set, `home`, geometry, isolation                        | draft  |
+| [02](02-park-and-restore.md)       | Park/restore write path, hide/unhide ordering, failures, status and bindings | draft  |
+| [03](03-lifecycle-and-displays.md) | Display changes, stop restore, stranded windows on start                     | draft  |
+| [04](04-borders-and-docs.md)       | Borders `parked` input, feature docs, native check                           | draft  |
 
 ## Resolved questions
 
-The user approved every default on 2026-11-28:
+The user decided on 2026-11-28:
 
-1. `InactiveWindowsStayVisible` (an application needed on a visible workspace that also has windows on hidden ones) is not parked; the documented partial-isolation limit stays.
-2. A plain observed show with no mark and no suppression (for example a Dock click on a hidden application) parks.
+1. `InactiveWindowsStayVisible` is not parked; the documented partial-isolation limit stays.
+2. An application shown without activation (`open -g`, AppleScript, another application unhiding it) parks its hidden-workspace windows. An activation (Cmd-Tab, Dock click) is decided by the focus read and switches workspaces instead (decision 1).
 3. Bottom-right corner, a 1 point sliver, and a 48 point clamp tolerance.
 4. Tiling still hides the application again when the dialog closes (today's rehide).
-5. A park failure does not hide the application while its dialog is up; it is hidden after the dialog closes, through the existing rehide path.
+5. A park failure does not hide the application while its dialog is up; it is hidden after the mark ends, through the rehide path (decision 8).
 
 ## Verification
 
-- Pure and scenario tests per part (`cargo test -p stache-tiling`), `bun run lint`, `bun run format:check`.
-- Native check with the user's approval before the launch: release build, `files` workspace hidden, Finder → Empty Trash from the terminal workspace. Expected: browser windows gone within the AX write latency, dialog visible, Cancel without a blink, and switching to `files` shows the windows in place, never at the corner. Repeat with a Dock click on a hidden application (resolved question 2).
+- Pure, state and `runtime_tests` scenarios per part (`cargo test -p stache-tiling`), `bun run lint`, `bun run format:check`, `bun run generate-schema` with no diff afterwards.
+- Native only (the fake arena neither clamps like macOS nor autosaves frames): clamping of the park frame, AppKit frame autosave, exposure latency.
+- Native check with the user's approval before the launch: release build, `files` hidden, Finder → Empty Trash from the terminal workspace. Expected: browser windows gone within the latency, dialog visible, Cancel without a blink, switching to `files` shows the windows in place. Repeat with `open -g` of a hidden application (parks) and Cmd-Tab to it (switches, no park). Stop Tiling while parked: windows return.
 
 ## Affected docs
 
-- `docs/features/tiling.md`: the dialog rule, "Hide/unhide never gets stuck", Status, Borders and the inactive-workspaces notes.
+- `docs/features/tiling.md` (listed in part 04).
+- `docs/architecture/ipc.md` and `src/ui/src/ipc/bindings.gen.ts` (part 02).
 - `src/crates/modules/tiling/src/borders/model.rs` module doc.
