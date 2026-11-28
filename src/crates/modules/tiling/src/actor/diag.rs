@@ -24,7 +24,9 @@ pub struct Diag {
     origin: LogOrigin,
     phase: Option<Phase>,
     faults: Vec<String>,
-    failed: BTreeMap<ApplicationId, String>,
+    /// Failed applications: the reason and the label, kept so an application
+    /// that terminates while failed is still named.
+    failed: BTreeMap<ApplicationId, (String, String)>,
     truncated: BTreeSet<ApplicationId>,
     no_frame: BTreeMap<DisplayId, NoFrameReason>,
     intent_sequence: u64,
@@ -299,7 +301,7 @@ impl Diag {
             }
             self.faults = faults;
         }
-        let failed: BTreeMap<ApplicationId, String> = state
+        let failed: BTreeMap<ApplicationId, (String, String)> = state
             .startup
             .failed
             .iter()
@@ -310,20 +312,26 @@ impl Diag {
                     .get(application)
                     .cloned()
                     .unwrap_or_else(|| "tracking failed".to_owned());
-                (*application, reason)
+                (*application, (reason, label(state, *application)))
             })
             .collect();
-        for (application, reason) in &failed {
-            if self.failed.get(application) != Some(reason) {
+        for (application, (reason, name)) in &failed {
+            if self.failed.get(application).map(|(kept, _)| kept) != Some(reason) {
                 let retries = state.startup.retries.get(application).copied().unwrap_or(0);
                 logger.warn(format!(
-                    "tiling: {} excluded, only its own windows wait: {reason} (retries {retries})",
-                    label(state, *application)
+                    "tiling: {name} excluded, only its own windows wait: {reason} (retries {retries})"
                 ));
             }
         }
-        for application in self.failed.keys().filter(|app| !failed.contains_key(app)) {
-            logger.info(format!("tiling: {} recovered", label(state, *application)));
+        for (application, (_, name)) in &self.failed {
+            if failed.contains_key(application) {
+                continue;
+            }
+            if state.apps.contains_key(application) {
+                logger.info(format!("tiling: {name} recovered"));
+            } else {
+                logger.info(format!("tiling: {name} terminated while excluded"));
+            }
         }
         self.failed = failed;
         for application in state.startup.truncated.difference(&self.truncated) {
@@ -417,5 +425,78 @@ impl Diag {
                 label(state, application)
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use stache_macos::windows::{EnumerationAbort, WindowEventKind};
+    use stache_sdk::{LogRecord, Logger, ModuleId, Operation};
+
+    use super::*;
+    use crate::test_support::{Feed, app, info, ready, step};
+
+    #[derive(Default)]
+    struct Lines(Mutex<Vec<String>>);
+
+    impl Logger for Lines {
+        fn log(&self, record: LogRecord) { self.0.lock().expect("lines").push(record.message); }
+    }
+
+    fn diag() -> (Diag, Arc<Lines>) {
+        let lines = Arc::new(Lines::default());
+        let logger = ScopedLogger::new(
+            Arc::clone(&lines) as Arc<dyn Logger>,
+            ModuleId::new("tiling"),
+            Operation::Start,
+        );
+        (Diag::new(Some(logger), LogOrigin::default()), lines)
+    }
+
+    fn excluded(feed: &mut Feed, state: TilingState) -> TilingState {
+        step(
+            state,
+            feed.input(WindowEventKind::EnumerationAborted {
+                application: app(1),
+                reason: EnumerationAbort::Cancelled,
+            }),
+        )
+        .0
+    }
+
+    #[test]
+    fn a_failed_application_that_terminates_is_named_and_not_called_recovered() {
+        let mut feed = Feed::new(1);
+        let a = info(1, "com.a", "A");
+        let state = ready("", std::slice::from_ref(&a), &mut feed);
+        let state = excluded(&mut feed, state);
+        let (mut diag, lines) = diag();
+        diag.observe(&state);
+        let (state, _) = step(state, Input::Lifecycle {
+            kind: LifecycleKind::Terminated,
+            info: a,
+        });
+        diag.observe(&state);
+        let lines = lines.0.lock().expect("lines").clone();
+        assert!(lines.iter().any(|line| line == "tiling: A (com.a) terminated while excluded"));
+        assert!(!lines.iter().any(|line| line.contains("recovered")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_failed_application_listed_again_is_recovered() {
+        let mut feed = Feed::new(1);
+        let state = ready("", &[info(1, "com.a", "A")], &mut feed);
+        let state = excluded(&mut feed, state);
+        let (mut diag, lines) = diag();
+        diag.observe(&state);
+        let (state, _) = step(state, feed.complete(app(1)));
+        diag.observe(&state);
+        let lines = lines.0.lock().expect("lines").clone();
+        assert!(
+            lines.iter().any(|line| line == "tiling: A (com.a) recovered"),
+            "{lines:?}"
+        );
     }
 }
