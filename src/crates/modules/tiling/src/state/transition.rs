@@ -1733,7 +1733,7 @@ fn rejected(state: &mut TilingState, effect: &Effect) {
         }
         Effect::Untrack { .. }
         | Effect::CancelFrame { .. }
-        | Effect::HideApp { .. }
+        | Effect::HideApps { .. }
         | Effect::UnhideApp { .. }
         | Effect::ActivateApp { .. }
         | Effect::Focus { .. }

@@ -16,7 +16,7 @@
 //! [`BorderEngine`] is owned by one thread, the actor; it spawns nothing and
 //! waits for nothing. What other threads need is the shared [`SharedBorderRoute`]
 //! (`engine.route()`): the frame paths report into it as [`BorderFrames`], and
-//! the effects thread calls `hide_application_bounded` right before `HideApp`.
+//! the effects thread calls `hide_applications_bounded` right before `HideApps`.
 //! The engine never produces a Tiling input.
 //!
 //! # One batch per update
@@ -892,7 +892,7 @@ impl BorderEngine {
     }
 
     /// Hides the application's borders at once (an external hide observed
-    /// after the fact; also callable before `HideApp` on the actor thread).
+    /// after the fact; also callable before `HideApps` on the actor thread).
     /// Returns the acknowledgement to wait for, if the caller wants to.
     pub fn hide_application(&mut self, application: ApplicationId) -> HideRequest {
         let request = self.route.hide_application(application);

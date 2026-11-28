@@ -415,13 +415,15 @@ pub enum Effect {
         /// The exact window.
         window: WindowInstance,
     },
-    /// Hide this exact application instance. Emitted by the actor shell from
-    /// the visibility requirement, never by a pure transition.
-    HideApp {
+    /// Hide these exact application instances together: every border hide is
+    /// ordered out and awaited once, then every native hide is sent before any
+    /// fallback readback. Emitted by the actor shell from the visibility
+    /// requirement (one per turn), never by a pure transition.
+    HideApps {
         /// Registry.
         stamp: Stamp,
-        /// The exact application instance.
-        application: ApplicationId,
+        /// The exact application instances, in planned order.
+        applications: Vec<ApplicationId>,
     },
     /// Unhide this exact application instance the runtime hid.
     UnhideApp {

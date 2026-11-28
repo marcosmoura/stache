@@ -204,7 +204,7 @@ pub struct EffectEnv {
     /// The animation worker handle: inert until an enabled configuration.
     pub animation: Arc<AnimationControl>,
     /// The native border route: the effects thread hides an application's
-    /// borders through it right before `HideApp`. `None` composes none.
+    /// borders through it right before `HideApps`. `None` composes none.
     pub borders: Option<Arc<crate::borders::SharedBorderRoute>>,
 }
 
@@ -354,20 +354,23 @@ impl EffectEnv {
                 });
             }
             Effect::CancelFrame { window } => self.frames.cancel(window),
-            Effect::HideApp { stamp, application } => {
-                // The application's borders hide first, and the effects thread
-                // waits at most `BORDER_HIDE_WAIT` for the main thread to order
-                // them out. The hide is never delayed further for borders.
+            Effect::HideApps { stamp, ref applications } => {
+                // Every application's borders hide first, all at once, and the
+                // effects thread waits at most `BORDER_HIDE_WAIT` in total for
+                // the main thread to order them out. The hides are never
+                // delayed further for borders.
                 if let Some(route) = &self.borders {
-                    let _ = route.hide_application_bounded(application);
+                    let _ = route.hide_applications_bounded(applications);
                 }
-                let sent = self.visibility.execute_hide(&self.exec(stamp), application);
-                // A hide that provably did not go out must not leave the
-                // borders gated until a shown observation that never comes.
-                if !sent && let Some(route) = &self.borders {
-                    route.note_application_shown(application);
+                let sent = self.visibility.execute_hides(&self.exec(stamp), applications);
+                for (&application, sent) in applications.iter().zip(sent) {
+                    // A hide that provably did not go out must not leave the
+                    // borders gated until a shown observation that never comes.
+                    if !sent && let Some(route) = &self.borders {
+                        route.note_application_shown(application);
+                    }
+                    self.complete(stamp, CompletionResult::Visibility(application));
                 }
-                self.complete(stamp, CompletionResult::Visibility(application));
             }
             Effect::UnhideApp { stamp, application } => {
                 self.visibility.execute_unhide(&self.exec(stamp), application);
@@ -411,8 +414,10 @@ impl EffectEnv {
             Effect::WriteFrame { window, plan_sequence, .. } => {
                 self.frames.finish(window, plan_sequence);
             }
-            Effect::HideApp { application, .. } => {
-                self.visibility.cancel_planned(Planned::Hide(application));
+            Effect::HideApps { ref applications, .. } => {
+                for &application in applications {
+                    self.visibility.cancel_planned(Planned::Hide(application));
+                }
             }
             Effect::UnhideApp { application, .. } => {
                 self.visibility.cancel_planned(Planned::Unhide(application));
@@ -745,7 +750,7 @@ const fn effect_stamp(effect: &Effect) -> Option<Stamp> {
         | Effect::ReadFocus { stamp, .. }
         | Effect::Untrack { stamp, .. }
         | Effect::ListApplications { stamp }
-        | Effect::HideApp { stamp, .. }
+        | Effect::HideApps { stamp, .. }
         | Effect::UnhideApp { stamp, .. }
         | Effect::ActivateApp { stamp, .. }
         | Effect::Focus { stamp, .. }
@@ -1344,20 +1349,43 @@ impl Engine {
         let stamp = stamp?;
         self.diag.planned(state, &planned);
         self.diag.kept_last(state, requirement.kept_last);
+        // Planned order puts the hides last; they go out as one batch after
+        // the unhides and activations, in their planned order.
+        let mut hides = Vec::new();
         for request in planned {
             let effect = match request {
-                Planned::Hide(application) => Effect::HideApp { stamp, application },
+                Planned::Hide(application) => {
+                    hides.push(application);
+                    continue;
+                }
                 Planned::Unhide(application) => Effect::UnhideApp { stamp, application },
                 Planned::Activate(application) => Effect::ActivateApp { stamp, application },
             };
             if let Err(error) = self.runner.submit(effect) {
                 visibility.cancel_planned(request);
-                if error == RunnerError::Closed {
-                    let _ = self.ingress.submit(Input::Fault(HealthFault::Disconnected));
+                self.note_runner_error(error);
+            }
+        }
+        if !hides.is_empty() {
+            let effect = Effect::HideApps {
+                stamp,
+                applications: hides.clone(),
+            };
+            if let Err(error) = self.runner.submit(effect) {
+                for application in hides {
+                    visibility.cancel_planned(Planned::Hide(application));
                 }
+                self.note_runner_error(error);
             }
         }
         visibility.next_deadline(now)
+    }
+
+    /// A refused visibility submission: a closed runner is a disconnect.
+    fn note_runner_error(&self, error: RunnerError) {
+        if error == RunnerError::Closed {
+            let _ = self.ingress.submit(Input::Fault(HealthFault::Disconnected));
+        }
     }
 
     fn dispatch(&self, effects: Vec<Effect>) {

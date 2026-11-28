@@ -1519,7 +1519,7 @@ fn a_reload_without_workspace_changes_reassigns_nothing() {
     assert!(
         !effects.iter().any(|e| matches!(
             e,
-            Effect::Focus { .. } | Effect::HideApp { .. } | Effect::UnhideApp { .. }
+            Effect::Focus { .. } | Effect::HideApps { .. } | Effect::UnhideApp { .. }
         )),
         "{effects:?}"
     );

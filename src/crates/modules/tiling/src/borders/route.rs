@@ -4,7 +4,7 @@
 //! itself hides.
 //!
 //! The engine (`engine.rs`) is owned by the actor thread. Frames arrive on the
-//! actor, the animation worker and the effects threads, and `HideApp` runs on
+//! actor, the animation worker and the effects threads, and `HideApps` runs on
 //! the effects thread, so what those threads need lives here behind one short
 //! `Mutex`. The lock is only ever held to copy or update small plain values: it
 //! is never held across [`OverlayControl::apply`], an acknowledgement wait or
@@ -341,7 +341,7 @@ impl SharedBorderRoute {
     /// windows hidden and the acknowledgement to wait for. Never waits.
     ///
     /// Callable from any thread (the actor for an external hide, the effects
-    /// thread before `HideApp`).
+    /// thread before `HideApps`).
     #[must_use]
     pub fn hide_application(&self, application: ApplicationId) -> HideRequest {
         let (targets, fallback) = {
@@ -379,23 +379,46 @@ impl SharedBorderRoute {
     }
 
     /// [`Self::hide_application`] and wait at most [`BORDER_HIDE_WAIT`] for the
-    /// acknowledgement. For the effects thread, right before `HideApp`.
+    /// acknowledgement.
     pub fn hide_application_bounded(&self, application: ApplicationId) -> HideWait {
+        self.hide_applications_bounded(&[application])
+    }
+
+    /// [`Self::hide_application`] for every application at once, then one wait
+    /// of at most [`BORDER_HIDE_WAIT`] in total for all their acknowledgements.
+    /// For the effects thread, right before `HideApps`. The outcome is the
+    /// worst one: `TimedOut`, then `Skipped`, then `Acked`, then `Nothing`.
+    pub fn hide_applications_bounded(&self, applications: &[ApplicationId]) -> HideWait {
         let started = Instant::now();
-        self.log.debug(|| format!("hide_application_bounded start app={application:?}"));
-        let request = self.hide_application(application);
-        let windows = request.windows.len();
-        let Some(ticket) = request.ticket else {
+        self.log
+            .debug(|| format!("hide_application_bounded start apps={applications:?}"));
+        let requests: Vec<HideRequest> = applications
+            .iter()
+            .map(|application| self.hide_application(*application))
+            .collect();
+        let windows: usize = requests.iter().map(|request| request.windows.len()).sum();
+        let deadline = started + BORDER_HIDE_WAIT;
+        let mut outcome = HideWait::Nothing;
+        for ticket in requests.iter().filter_map(|request| request.ticket.as_ref()) {
+            let next = await_hide(ticket, deadline.saturating_duration_since(Instant::now()));
+            outcome = match (outcome, next) {
+                (HideWait::TimedOut, _) | (_, HideWait::TimedOut) => HideWait::TimedOut,
+                (HideWait::Skipped(error), _) | (_, HideWait::Skipped(error)) => {
+                    HideWait::Skipped(error)
+                }
+                _ => HideWait::Acked,
+            };
+        }
+        if outcome == HideWait::Nothing {
             self.log.debug(|| {
                 format!(
-                    "hide_application_bounded outcome=Nothing app={application:?} windows={windows} \
-                     elapsed_us={}",
+                    "hide_application_bounded outcome=Nothing apps={applications:?} \
+                     windows={windows} elapsed_us={}",
                     started.elapsed().as_micros()
                 )
             });
             return HideWait::Nothing;
-        };
-        let outcome = await_hide(&ticket, BORDER_HIDE_WAIT);
+        }
         match outcome {
             HideWait::TimedOut => {
                 self.late_hides.fetch_add(1, Ordering::Relaxed);
@@ -408,7 +431,7 @@ impl SharedBorderRoute {
         let line = || {
             let elapsed = started.elapsed();
             format!(
-                "hide_application_bounded outcome={outcome:?} app={application:?} \
+                "hide_application_bounded outcome={outcome:?} apps={applications:?} \
                  windows={windows} elapsed_us={} ({:.2}ms, bound {}ms)",
                 elapsed.as_micros(),
                 elapsed.as_secs_f64() * 1000.0,

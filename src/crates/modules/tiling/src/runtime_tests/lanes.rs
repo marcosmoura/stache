@@ -189,7 +189,10 @@ fn a_switch_completes_while_every_read_of_another_application_is_held() {
     assert!(planned.contains(&Planned::Hide(a)) && planned.contains(&Planned::Unhide(b)));
     for request in planned {
         bench.submit(match request {
-            Planned::Hide(application) => Effect::HideApp { stamp, application },
+            Planned::Hide(application) => Effect::HideApps {
+                stamp,
+                applications: vec![application],
+            },
             Planned::Unhide(application) => Effect::UnhideApp { stamp, application },
             Planned::Activate(application) => Effect::ActivateApp { stamp, application },
         });
@@ -420,9 +423,9 @@ impl Bench {
             Instant::now(),
         );
         assert_eq!(planned, vec![Planned::Hide(a)]);
-        self.submit(Effect::HideApp {
+        self.submit(Effect::HideApps {
             stamp: self.stamp,
-            application: a,
+            applications: vec![a],
         });
         assert!(held.wait_entered(1, Duration::from_secs(10)), "the hide is held");
         held
@@ -697,7 +700,10 @@ fn a_full_read_queue_refuses_reads_but_never_a_frame_write_or_a_hide() {
     );
     assert_eq!(planned, vec![Planned::Hide(hidden)]);
     assert_eq!(
-        bench.runner.submit(Effect::HideApp { stamp, application: hidden }),
+        bench.runner.submit(Effect::HideApps {
+            stamp,
+            applications: vec![hidden]
+        }),
         Ok(())
     );
     assert!(reached(|| bench

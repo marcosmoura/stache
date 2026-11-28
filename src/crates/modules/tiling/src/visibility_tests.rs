@@ -636,6 +636,59 @@ fn an_uncertain_axhidden_fallback_stays_pending_possible() {
     assert_eq!(f.vis.ownership(f.id(0)), Some(Ownership::PendingPossible));
 }
 
+/// Two hides planned in one turn: both public hides are sent before the first
+/// `AXHidden` fallback (and its readback) runs.
+#[test]
+fn hides_of_one_turn_send_every_public_hide_before_any_fallback_readback() {
+    let f = Fixture::new(&["com.a", "com.b"]);
+    let (a, b) = (f.id(0), f.id(1));
+    assert_eq!(
+        f.plan(vec![entry(a, false, false), entry(b, false, false)]),
+        vec![Planned::Hide(a), Planned::Hide(b)]
+    );
+    f.native.backend.refuse_visibility();
+    f.windows.script_hidden(written(Ok(()), true, IssuedKind::Applied));
+    f.windows.script_hidden(written(Ok(()), true, IssuedKind::Applied));
+    let held = f.windows.hold_hidden_of(a);
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| f.vis.execute_hides(&f.exec(), &[a, b]));
+        assert!(
+            held.wait_entered(1, Duration::from_secs(10)),
+            "A's fallback is held"
+        );
+        assert_eq!(
+            f.requests(),
+            vec![
+                (f.key(0), VisibilityOperation::Hide),
+                (f.key(1), VisibilityOperation::Hide)
+            ],
+            "both public hides went out before A's fallback readback"
+        );
+        assert!(
+            !f.hidden_calls()
+                .contains(&FakeBackendCall::Hidden(b, HiddenOperation::Set(true))),
+            "B's fallback waits behind A's"
+        );
+        held.release();
+        assert_eq!(run.join().expect("hides"), vec![true, true]);
+    });
+    assert_eq!(f.vis.ownership(a), Some(Ownership::Confirmed));
+    assert_eq!(f.vis.ownership(b), Some(Ownership::Confirmed));
+}
+
+/// One hide of the batch provably not sent leaves the other untouched.
+#[test]
+fn a_not_sent_hide_in_a_batch_does_not_affect_the_other() {
+    let f = Fixture::new(&["com.a", "com.b"]);
+    let (a, b) = (f.id(0), f.id(1));
+    let _ = f.plan(vec![entry(a, false, false), entry(b, false, false)]);
+    f.native.backend.terminate(f.key(0));
+    assert_eq!(f.vis.execute_hides(&f.exec(), &[a, b]), vec![false, true]);
+    assert_eq!(f.vis.ownership(a), None);
+    assert_eq!(f.vis.ownership(b), Some(Ownership::PendingIssued));
+    assert_eq!(f.requests(), vec![(f.key(1), VisibilityOperation::Hide)]);
+}
+
 #[test]
 fn a_replaced_or_dead_instance_is_never_owned() {
     let f = Fixture::new(&["com.a"]);

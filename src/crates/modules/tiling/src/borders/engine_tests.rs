@@ -362,6 +362,53 @@ fn a_hide_that_is_not_acknowledged_in_time_proceeds_and_counts_a_late_hide() {
     );
 }
 
+/// Two applications hidden in one turn: both overlays are ordered out at once
+/// and a main thread that never acknowledges costs one bound, not two.
+#[test]
+fn the_border_hides_of_one_turn_share_one_bounded_wait() {
+    let mut rig = Rig::queued();
+    let (a, b) = (app(1), app(2));
+    let (wa, wb) = (rig.window(1, 1), rig.window(2, 1));
+    rig.executor.set_on_main(true);
+    show_all(&mut rig, vec![entry(wa, a, 11), entry(wb, b, 12)]);
+    rig.executor.set_on_main(false);
+    assert_eq!(rig.backend.ordered_in(), 2);
+
+    let started = Instant::now();
+    let outcome = rig.route.hide_applications_bounded(&[a, b]);
+    let waited = started.elapsed();
+    assert_eq!(outcome, HideWait::TimedOut);
+    assert!(
+        waited >= BORDER_HIDE_WAIT && waited < BORDER_HIDE_WAIT * 2,
+        "one bound in total, waited {waited:?}"
+    );
+    assert!(rig.route.application_hidden(a) && rig.route.application_hidden(b));
+    // Both hides were queued before the wait: one drain orders both out.
+    rig.executor.drain();
+    assert_eq!(rig.backend.ordered_in(), 0);
+}
+
+/// A main thread that acknowledges late but within the bound: both border
+/// hides are acknowledged by the one wait.
+#[test]
+fn the_border_hides_of_one_turn_are_acknowledged_by_one_delayed_drain() {
+    let mut rig = Rig::queued();
+    let (a, b) = (app(1), app(2));
+    let (wa, wb) = (rig.window(1, 1), rig.window(2, 1));
+    rig.executor.set_on_main(true);
+    show_all(&mut rig, vec![entry(wa, a, 11), entry(wb, b, 12)]);
+    rig.executor.set_on_main(false);
+    let executor = Arc::clone(&rig.executor);
+    let helper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        executor.drain()
+    });
+    assert_eq!(rig.route.hide_applications_bounded(&[a, b]), HideWait::Acked);
+    helper.join().expect("helper");
+    assert_eq!(rig.backend.ordered_in(), 0);
+    assert_eq!(rig.route.counters().late_hides, 0);
+}
+
 #[test]
 fn nothing_to_hide_waits_for_nothing() {
     let rig = Rig::queued();

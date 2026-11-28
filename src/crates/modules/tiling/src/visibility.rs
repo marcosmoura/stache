@@ -1506,50 +1506,86 @@ impl VisibilityControl {
         reason = "the planned hide's result is also reported"
     )]
     pub fn execute_hide(&self, exec: &Exec<'_>, application: ApplicationId) -> bool {
-        let evidence = self.hide_evidence(exec, application);
+        self.execute_hides(exec, &[application])[0]
+    }
+
+    /// Runs the planned hides of one turn together: every public hide is sent
+    /// back to back first, then the `AXHidden` fallbacks (each with its
+    /// readback) of the refused ones. Returns, per application in order,
+    /// whether a hide may have reached it (`false` is proof nothing was sent).
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "the planned hides' results are also reported"
+    )]
+    pub fn execute_hides(&self, exec: &Exec<'_>, applications: &[ApplicationId]) -> Vec<bool> {
+        let mut refused = Vec::new();
+        let mut sent = vec![false; applications.len()];
+        for (index, application) in applications.iter().copied().enumerate() {
+            match self.hide_public(exec, application) {
+                Some(evidence) => sent[index] = self.finish_hide(application, evidence),
+                None => refused.push(index),
+            }
+        }
+        for index in refused {
+            let application = applications[index];
+            let evidence = self.hide_fallback(exec, application);
+            sent[index] = self.finish_hide(application, evidence);
+        }
+        sent
+    }
+
+    fn finish_hide(&self, application: ApplicationId, evidence: HideEvidence) -> bool {
         let sent = !matches!(evidence, HideEvidence::NotSent(_));
         self.report(Report::Hide(application, evidence));
         sent
     }
 
-    fn hide_evidence(&self, exec: &Exec<'_>, application: ApplicationId) -> HideEvidence {
+    /// The public hide. `None`: refused, the `AXHidden` fallback decides.
+    fn hide_public(&self, exec: &Exec<'_>, application: ApplicationId) -> Option<HideEvidence> {
         let Some(actions) = exec.actions else {
-            return HideEvidence::NotSent("application control unavailable".to_owned());
+            return Some(HideEvidence::NotSent(
+                "application control unavailable".to_owned(),
+            ));
         };
         let authorization =
             actions.visibility_authorization(application, Instant::now() + VISIBILITY_DEADLINE);
         let Some(id) = self.arm(Armed::Visibility(authorization.clone())) else {
-            return HideEvidence::NotSent("sealed".to_owned());
+            return Some(HideEvidence::NotSent("sealed".to_owned()));
         };
         let public = actions.hide(&authorization);
         self.disarm(id);
-        match public {
+        Some(match public {
             VisibilityOutcome::Requested => HideEvidence::Sent,
-            VisibilityOutcome::Refused => match self.ax_write(exec, application, true, false) {
-                HiddenOutcome::Written { status: Ok(()), observed, .. } => {
-                    if observed == stache_macos::ax::AxReading::Value(true) {
-                        HideEvidence::Confirmed
-                    } else {
-                        HideEvidence::Sent
-                    }
-                }
-                HiddenOutcome::Written { kind, status, .. } => {
-                    use stache_macos::windows::IssuedKind;
-                    if kind == IssuedKind::Uncertain {
-                        HideEvidence::Possible(format!("AXHidden fallback uncertain: {status:?}"))
-                    } else {
-                        HideEvidence::NotSent(format!("hide refused; AXHidden {status:?}"))
-                    }
-                }
-                HiddenOutcome::Unobserved => {
-                    HideEvidence::Possible("AXHidden fallback not acknowledged".to_owned())
-                }
-                other => HideEvidence::NotSent(format!("hide refused; fallback {other:?}")),
-            },
+            VisibilityOutcome::Refused => return None,
             VisibilityOutcome::Uncertain(error) => {
                 HideEvidence::Possible(format!("hide not acknowledged: {error}"))
             }
             other => HideEvidence::NotSent(format!("{other:?}")),
+        })
+    }
+
+    /// The `AXHidden` fallback of a refused public hide, with its readback.
+    fn hide_fallback(&self, exec: &Exec<'_>, application: ApplicationId) -> HideEvidence {
+        match self.ax_write(exec, application, true, false) {
+            HiddenOutcome::Written { status: Ok(()), observed, .. } => {
+                if observed == stache_macos::ax::AxReading::Value(true) {
+                    HideEvidence::Confirmed
+                } else {
+                    HideEvidence::Sent
+                }
+            }
+            HiddenOutcome::Written { kind, status, .. } => {
+                use stache_macos::windows::IssuedKind;
+                if kind == IssuedKind::Uncertain {
+                    HideEvidence::Possible(format!("AXHidden fallback uncertain: {status:?}"))
+                } else {
+                    HideEvidence::NotSent(format!("hide refused; AXHidden {status:?}"))
+                }
+            }
+            HiddenOutcome::Unobserved => {
+                HideEvidence::Possible("AXHidden fallback not acknowledged".to_owned())
+            }
+            other => HideEvidence::NotSent(format!("hide refused; fallback {other:?}")),
         }
     }
 
