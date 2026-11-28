@@ -127,12 +127,20 @@ ln -s /Applications/Stache.app/Contents/MacOS/stache ~/.local/bin/stache
 Check it with `stache --version` or `stache cache path`. When the app is running, commands
 through the link are answered by it.
 
+## Diagnostics
+
+An app opened from Finder has no terminal, so its log lines on stderr are lost. To keep them, set
+`debug = true` under `[logging]` in `~/.config/stache/global.toml` (no restart needed). The app then
+also writes every line that passes `level` to `~/Library/Logs/Stache/stache.log` (`Stache Next` for a
+development build). The file is rotated once at 10 MB to `stache.log.1`. Set `debug = false` to stop.
+
 ## Uninstall
 
 1. Choose **Quit** from the Stache menu bar icon.
 2. Move `Stache.app` to the Trash and remove the link: `rm ~/.local/bin/stache` (or wherever you
    created it).
-3. Remove the cache at `~/Library/Caches/com.marcosmoura.stache` and, only while the app is not
+3. Remove the cache at `~/Library/Caches/com.marcosmoura.stache`, the debug log folder
+   `~/Library/Logs/Stache` if you turned on `[logging] debug`, and, only while the app is not
    running, `$TMPDIR/com.marcosmoura.stache`.
 4. **Your configuration stays unless you remove it.** `~/.config/stache` (or
    `$XDG_CONFIG_HOME/stache`) is yours and holds settings you may want later. The next command

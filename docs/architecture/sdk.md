@@ -827,6 +827,27 @@ already reports a start error, a failure in the reconciliation pass that follows
 is logged at `warn` with the reloading module and `Operation::Reload` instead of
 being discarded.
 
+### Debug log file
+
+The host logger (`StderrLogger`, `src/crates/app/src/logging.rs`) always writes
+`stache: {level} {module}.{operation}: {message}` to stderr. While `[logging] debug = true` in
+`global.toml` it also appends every record that passes the live `level` to `stache.log`, one line
+each, prefixed with a UTC ISO-8601 timestamp with milliseconds (`2026-11-28T12:34:56.789Z stache: …`).
+A release build writes `~/Library/Logs/Stache/stache.log`, a development build
+`~/Library/Logs/Stache Next/stache.log` (`AppPaths::logs_directory()`, resolved from the injected
+home like the cache and Application Support directories; it creates nothing, the logger creates the
+directory `0700` and the file `0600` on demand). A symlinked directory or file is refused.
+
+The file is opened in append mode, so it grows across launches. A line that would take it past
+10 MB renames it to `stache.log.1`, replacing any earlier one, and continues in a fresh
+`stache.log`; one rotation is kept. `debug` follows accepted `global.toml` loads and reloads like
+`level` (the store updates `LogFilter::set_debug`): the file closes when it is turned off, noticed
+on the next record that passes the level, and opens again, appending, when it is turned on. A
+failure to open, rotate or write is reported once on stderr (re-armed when `debug` is toggled),
+drops the handle so the next record retries, and never stops the app. The records written before
+the first accepted `global.toml` (for example the instance and collision checks) are not in the
+file. One mutex guards the open handle and is held only for one short write.
+
 ## Fake module example
 
 This compiles against the shipped API. The executor and permission provider are

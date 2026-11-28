@@ -560,7 +560,7 @@ impl ConfigStore {
         let revision = state.global_revision;
         state.diagnostics.remove(&file);
         drop(state);
-        self.log_filter.set_level(config.log_level());
+        self.apply_logging(&config);
         self.notify_global(&config);
         ReloadOutcome::Applied { revision }
     }
@@ -654,8 +654,13 @@ impl ConfigStore {
         state.diagnostics.remove(&ConfigFileId::Global);
         state.global = Some(config.clone());
         drop(state);
-        self.log_filter.set_level(config.log_level());
+        self.apply_logging(config);
         self.notify_global(config);
+    }
+
+    fn apply_logging(&self, config: &GlobalConfig) {
+        self.log_filter.set_level(config.log_level());
+        self.log_filter.set_debug(config.logging.debug);
     }
 
     fn record(&self, diagnostic: ConfigDiagnostic) {
@@ -1276,6 +1281,28 @@ mod tests {
         assert!(
             matches!(store.reload_global(), ReloadOutcome::Rejected(_)),
             "an identical bad global save must be retried"
+        );
+    }
+
+    #[test]
+    fn the_debug_switch_follows_the_first_load_and_accepted_reloads_only() {
+        let (_root, _registry, store, _handle) = setup();
+        fs::write(store.paths().global_file(), "[logging]\ndebug = true\n").expect("write global");
+        assert!(matches!(store.load_global(), Initial::Loaded(_)));
+        assert!(store.log_filter().debug());
+
+        fs::write(store.paths().global_file(), "[logging]\ndebug = false\n").expect("write global");
+        assert!(matches!(store.reload_global(), ReloadOutcome::Applied { .. }));
+        assert!(!store.log_filter().debug());
+
+        fs::write(store.paths().global_file(), "[logging]\ndebug = true\n").expect("write global");
+        assert!(matches!(store.reload_global(), ReloadOutcome::Applied { .. }));
+        assert!(store.log_filter().debug());
+        fs::write(store.paths().global_file(), "logging = ").expect("write broken global");
+        assert!(matches!(store.reload_global(), ReloadOutcome::Rejected(_)));
+        assert!(
+            store.log_filter().debug(),
+            "a rejected reload keeps the previous switch"
         );
     }
 

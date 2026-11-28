@@ -54,7 +54,9 @@ Every file starts with `#:schema <url>`, the Taplo/Tombi convention that points
 an editor at `schemas/<id>.schema.json`. It is an ordinary comment to the parser;
 there is no `$schema` data key.
 
-`global.toml` holds `logging`, `exec_on_startup` and `[ui]`. `[ui] appearance`
+`global.toml` holds `logging`, `exec_on_startup` and `[ui]`. `[logging] level` is the
+minimum severity (`"info"` by default); `[logging] debug` (`false` by default) also writes every
+record that passes the level to a log file ([debug log file](sdk.md#debug-log-file)). `[ui] appearance`
 is `"system"` (default), `"light"` or `"dark"`; any other value is a type error at
 `ui.appearance`. The effect is app-wide: the host sets the application
 appearance (`AppHandle::set_theme`, i.e. `NSApp.appearance` = nil, Aqua or Dark
@@ -402,8 +404,8 @@ module is `Failed`, and the store reports `Applied` plus an application
 diagnostic; the next changed configuration retries. Deleting a file retains the
 last good runtime until a valid replacement is written.
 
-`global.toml` updates the injected `LogFilter` immediately, so level changes
-are live. Every accepted `global.toml` (the first load, including the
+`global.toml` updates the injected `LogFilter` immediately, so level and `debug` changes
+are live (the debug log file opens or closes without a restart). Every accepted `global.toml` (the first load, including the
 default for a missing file, and every applied reload) reaches the store's
 `on_global_accepted` observers; the host's observer calls
 `WindowBackend::set_appearance`. The first accepted value and every change

@@ -2728,7 +2728,13 @@ export type LoggingConfig = LoggingConfig_Serialize | LoggingConfig_Deserialize;
 export type LoggingConfig_Deserialize = {
 	/**  Minimum severity the host writes. */
 	level?: LogLevel,
-	/**  Whether the host includes development-only detail in its records. */
+	/**
+	 *  Whether the host also writes every record that passes `level` to a log
+	 *  file, `~/Library/Logs/Stache/stache.log` (a development build uses its
+	 *  own folder), rotated once to `stache.log.1` at 10 MB. Stderr is
+	 *  unchanged. Off by default; a reload turns it on or off without a
+	 *  restart.
+	 */
 	debug?: boolean,
 };
 
@@ -2736,7 +2742,13 @@ export type LoggingConfig_Deserialize = {
 export type LoggingConfig_Serialize = {
 	/**  Minimum severity the host writes. */
 	level: LogLevel,
-	/**  Whether the host includes development-only detail in its records. */
+	/**
+	 *  Whether the host also writes every record that passes `level` to a log
+	 *  file, `~/Library/Logs/Stache/stache.log` (a development build uses its
+	 *  own folder), rotated once to `stache.log.1` at 10 MB. Stderr is
+	 *  unchanged. Off by default; a reload turns it on or off without a
+	 *  restart.
+	 */
 	debug: boolean,
 };
 

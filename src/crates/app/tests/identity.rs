@@ -31,10 +31,12 @@ const IDENTIFIER_ALLOWED: &[&str] = &[
 ];
 
 /// Files allowed to hold the development product name as a literal: the dev
-/// overlay, and the published limitation that tells a release user what a
-/// development build is.
+/// overlay, the published limitation that tells a release user what a
+/// development build is, and the path module that names each identity's log
+/// directory.
 const PRODUCT_NAME_ALLOWED: &[&str] = &[
     "src/crates/app/tauri.dev.conf.json",
+    "src/crates/sdk/src/paths.rs",
     "scripts/release/publish.ts",
 ];
 

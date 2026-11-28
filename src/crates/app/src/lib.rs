@@ -437,7 +437,10 @@ fn run_with(
     };
     let catalog = catalog::catalog().map_err(|error| error.to_string())?;
     let filter = Arc::new(LogFilter::default());
-    let logger: Arc<dyn Logger> = Arc::new(StderrLogger::new(Arc::clone(&filter)));
+    let logger: Arc<dyn Logger> = Arc::new(
+        StderrLogger::new(Arc::clone(&filter))
+            .with_log_file(app_paths.logs_directory().to_path_buf()),
+    );
     // A foreign process with this identifier refuses before the tray,
     // modules or socket exist; the sibling only warns. Nothing is signaled.
     collision::guard(

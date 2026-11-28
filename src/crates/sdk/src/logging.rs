@@ -6,7 +6,7 @@
 //! can therefore use different loggers without initialization races.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -103,14 +103,16 @@ impl Logger for DiscardLogger {
     fn log(&self, _record: LogRecord) {}
 }
 
-/// A shared, atomically updated minimum log level.
+/// A shared, atomically updated minimum log level and debug-file switch.
 ///
-/// The configuration store updates it when `global.toml` is accepted, and an
+/// The configuration store updates both when `global.toml` is accepted, and an
 /// injected [`Logger`] can consult [`LogFilter::allows`] before formatting a
-/// record. This keeps level changes live without a process-wide logger.
+/// record and [`LogFilter::debug`] before writing the debug log file. This
+/// keeps level and file changes live without a process-wide logger.
 #[derive(Debug)]
 pub struct LogFilter {
     level: AtomicU8,
+    debug: AtomicBool,
 }
 
 impl LogFilter {
@@ -119,6 +121,7 @@ impl LogFilter {
     pub const fn new(level: LogLevel) -> Self {
         Self {
             level: AtomicU8::new(level.byte()),
+            debug: AtomicBool::new(false),
         }
     }
 
@@ -128,6 +131,14 @@ impl LogFilter {
 
     /// Replaces the minimum level.
     pub fn set_level(&self, level: LogLevel) { self.level.store(level.byte(), Ordering::Relaxed); }
+
+    /// Whether the host also writes accepted records to its debug log file
+    /// (`[logging] debug`). Off by default.
+    #[must_use]
+    pub fn debug(&self) -> bool { self.debug.load(Ordering::Relaxed) }
+
+    /// Turns the debug log file on or off.
+    pub fn set_debug(&self, debug: bool) { self.debug.store(debug, Ordering::Relaxed); }
 
     /// Whether a record at `level` passes the filter.
     #[must_use]
@@ -260,5 +271,15 @@ mod tests {
         filter.set_level(LogLevel::Debug);
         assert_eq!(filter.level(), LogLevel::Debug);
         assert!(filter.allows(LogLevel::Debug));
+    }
+
+    #[test]
+    fn log_filter_debug_switch_is_off_by_default_and_live() {
+        let filter = LogFilter::default();
+        assert!(!filter.debug());
+        filter.set_debug(true);
+        assert!(filter.debug());
+        filter.set_debug(false);
+        assert!(!filter.debug());
     }
 }

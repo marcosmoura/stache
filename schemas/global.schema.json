@@ -77,7 +77,7 @@
       "type": "object",
       "properties": {
         "debug": {
-          "description": "Whether the host includes development-only detail in its records.",
+          "description": "Whether the host also writes every record that passes `level` to a log\nfile, `~/Library/Logs/Stache/stache.log` (a development build uses its\nown folder), rotated once to `stache.log.1` at 10 MB. Stderr is\nunchanged. Off by default; a reload turns it on or off without a\nrestart.",
           "type": "boolean",
           "default": false
         },

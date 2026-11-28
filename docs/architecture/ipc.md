@@ -450,6 +450,9 @@ test seam; every production caller uses `resolve`:
   used, which may still hold its files (`stache.sock`, `wallpapers`, `media_artwork`); they are never
   read, and `stache cache clear` would remove them with the rest of the tree. A development build's
   cache is `~/Library/Caches/com.marcosmoura.stache.next`;
+- logs: `~/Library/Logs/Stache` (release) or `~/Library/Logs/Stache Next` (development), holding
+  the optional `stache.log` of `[logging] debug` (see
+  [sdk.md](sdk.md#debug-log-file)); `AppPaths::logs_directory()` creates nothing;
 - runtime: `$TMPDIR/<identity>`, never beneath the cache;
 - socket: `runtime/ipc`, rejected above 103 bytes because that is the
   macOS `sun_path` limit;

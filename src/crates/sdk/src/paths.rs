@@ -1,8 +1,9 @@
 //! Identity-isolated cache and runtime directories.
 //!
 //! A build's state lives under its own bundle identity: cache files live under
-//! `~/Library/Caches/<identity>` and the control socket lives in a per-user
-//! macOS temporary directory of the same name. A release build uses
+//! `~/Library/Caches/<identity>`, the control socket lives in a per-user
+//! macOS temporary directory of the same name and the optional debug log file
+//! lives under `~/Library/Logs/<product name>`. A release build uses
 //! [`RELEASE_IDENTITY`], a debug build [`DEVELOPMENT_IDENTITY`], so the two
 //! never share a lock, socket, cache or durable state. Nothing here
 //! reads the process environment implicitly; callers pass an
@@ -56,6 +57,10 @@ const fn same_str(left: &str, right: &str) -> bool {
 /// the command line. The desktop reads its name from the package information.
 pub const PRODUCT_NAME: &str = "Stache";
 
+/// The development build's product name: the log directory name under
+/// `~/Library/Logs` of a development identity.
+pub const DEVELOPMENT_PRODUCT_NAME: &str = "Stache Next";
+
 /// Socket file name inside the runtime directory.
 pub const SOCKET_FILE_NAME: &str = "ipc";
 
@@ -102,6 +107,7 @@ pub struct AppPaths {
     cache: PathBuf,
     runtime: PathBuf,
     support: PathBuf,
+    logs: PathBuf,
     owner: u32,
 }
 
@@ -146,7 +152,19 @@ impl AppPaths {
         {
             return Err(AppPathError::OverlappingDirectories { cache: support, runtime });
         }
-        Ok(Self { cache, runtime, support, owner })
+        let product = if identity == RELEASE_IDENTITY {
+            PRODUCT_NAME
+        } else {
+            DEVELOPMENT_PRODUCT_NAME
+        };
+        let logs = resolve_anchor(&home.join("Library").join("Logs"))?.join(product);
+        Ok(Self {
+            cache,
+            runtime,
+            support,
+            logs,
+            owner,
+        })
     }
 
     /// The cache directory.
@@ -165,6 +183,14 @@ impl AppPaths {
     /// named subdirectory of it. Resolving this path creates nothing.
     #[must_use]
     pub fn application_support_directory(&self) -> &Path { &self.support }
+
+    /// The directory of the optional debug log file:
+    /// `~/Library/Logs/Stache` for the release identity and
+    /// `~/Library/Logs/Stache Next` for the development identity.
+    ///
+    /// Resolving this path creates nothing; the logger creates it on demand.
+    #[must_use]
+    pub fn logs_directory(&self) -> &Path { &self.logs }
 
     /// The expected owner: the current process's effective user ID.
     #[must_use]
@@ -365,6 +391,31 @@ mod tests {
         assert!(!paths.application_support_directory().starts_with(paths.cache_directory()));
         assert!(!paths.application_support_directory().starts_with(paths.runtime_directory()));
         assert!(!paths.runtime_directory().starts_with(paths.application_support_directory()));
+    }
+
+    #[test]
+    fn the_log_directory_follows_the_identity_product_name() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let environment = environment(root.path(), root.path());
+        let canonical = fs::canonicalize(root.path()).expect("canonical root");
+        let release = AppPaths::resolve_for(&environment, RELEASE_IDENTITY).expect("release");
+        let development =
+            AppPaths::resolve_for(&environment, DEVELOPMENT_IDENTITY).expect("development");
+        assert_eq!(release.logs_directory(), canonical.join("Library/Logs/Stache"));
+        assert_eq!(
+            development.logs_directory(),
+            canonical.join("Library/Logs/Stache Next")
+        );
+        assert!(!release.logs_directory().starts_with(development.logs_directory()));
+        assert!(!development.logs_directory().starts_with(release.logs_directory()));
+        assert_eq!(
+            AppPaths::resolve(&environment).expect("resolve").logs_directory(),
+            development.logs_directory()
+        );
+        assert!(
+            !canonical.join("Library/Logs").exists(),
+            "resolving creates nothing"
+        );
     }
 
     #[test]
