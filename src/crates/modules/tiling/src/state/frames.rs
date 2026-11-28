@@ -790,16 +790,18 @@ pub(super) fn plan_and_issue(state: &mut TilingState, fx: &mut Vec<Effect>) {
         });
     }
     // A marked hidden workspace stays marked while a write of it is in flight
-    // (its completion plans again) or waits for a slot.
+    // (its completion plans again), waits for a slot, or waits for its
+    // application to settle (a display change relists every application).
     if !limited {
         let records = &state.frames.records;
         let waiting: BTreeSet<WorkspaceId> = background
             .iter()
             .filter(|(token, _)| {
-                records
-                    .get(token)
-                    .and_then(|record| record.attempt.as_ref())
-                    .is_some_and(FrameAttempt::in_flight)
+                unsettled.as_ref().is_none_or(|apps| apps.contains(&token.application()))
+                    || records
+                        .get(token)
+                        .and_then(|record| record.attempt.as_ref())
+                        .is_some_and(FrameAttempt::in_flight)
             })
             .map(|(_, workspace)| *workspace)
             .collect();

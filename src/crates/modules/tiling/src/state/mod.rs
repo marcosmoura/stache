@@ -183,6 +183,13 @@ pub enum Cause {
     /// The application has a window that left `AXWindows` without a
     /// replacement; it is listed again after a Space change or an activation.
     Unlisted,
+    /// A read or write of one of the application's windows answered
+    /// `NotMember` or `Destroyed`; the application is listed again so a live
+    /// window is re-adopted.
+    Departed,
+    /// A real display-layout change applied; every tracked application is
+    /// listed again.
+    DisplayChanged,
 }
 
 /// Identity and metadata of a running application.

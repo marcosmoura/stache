@@ -774,6 +774,13 @@ fn no_screens_is_incomplete_and_keeps_workspaces_hotplug_moves_and_restores() {
     assert_eq!(state.phase(), Phase::Incomplete);
     let (state, _) = step(state, Input::Displays(Arc::new(one_display())));
     assert!(!state.no_screens);
+    // The display changes relisted the application; once it reports, Complete.
+    // The marks made during the first scan rerun it exactly once.
+    assert_eq!(state.phase(), Phase::Reconciling);
+    let (state, _) = run(state, vec![feed.enumerated(w, "w", 1), feed.complete(app(1))]);
+    assert_eq!(state.phase(), Phase::Reconciling);
+    let (state, _) = run(state, vec![feed.enumerated(w, "w", 1), feed.complete(app(1))]);
+    assert!(state.windows.contains_key(&w));
     assert_eq!(state.phase(), Phase::Complete);
 }
 
@@ -1026,4 +1033,56 @@ fn a_failed_application_is_retried_on_activation_and_relaunch_up_to_the_bound() 
         state = next;
     }
     assert_eq!(tracks, 1 + usize::from(MAX_TRACK_RETRIES));
+}
+
+fn refreshed(effects: &[Effect]) -> Vec<ApplicationId> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Refresh { application, .. } => Some(*application),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_real_display_change_relists_every_tracked_application() {
+    let (state, _feed) = fresh_state();
+    let lid_closed = DisplayLayout::new(vec![display(2, true, Some(60.0), 0.0)]);
+    let (state, effects) = step(state, Input::Displays(Arc::new(lid_closed.clone())));
+    assert_eq!(refreshed(&effects), vec![app(1)]);
+    // The identical layout again queues nothing extra.
+    let (_, effects) = step(state, Input::Displays(Arc::new(lid_closed)));
+    assert!(refreshed(&effects).is_empty());
+}
+
+#[test]
+fn the_first_display_layout_queues_no_refresh() {
+    let feed = Feed::new(1);
+    let (state, _) = run(TilingState::new(""), vec![
+        Input::Start(feed.stamp),
+        Input::Applications {
+            stamp: feed.stamp,
+            apps: vec![info(1, "com.a", "A")],
+        },
+        Input::Completion {
+            stamp: feed.stamp,
+            result: CompletionResult::Track(app(1), TrackOutcome::Tracking),
+        },
+    ]);
+    let (_, effects) = step(state, Input::Displays(Arc::new(one_display())));
+    assert!(refreshed(&effects).is_empty());
+}
+
+#[test]
+fn a_not_member_snapshot_relists_the_application_once() {
+    let (state, mut feed) = fresh_state();
+    let (a, b) = (feed.token(1, 1), feed.token(1, 2));
+    let (state, _) = run(state, vec![feed.created(a, "a", 1), feed.created(b, "b", 2)]);
+    let not_member = |w| Input::Completion {
+        stamp: feed.stamp,
+        result: CompletionResult::Snapshot(w, SnapshotOutcome::Stale(StaleReason::NotMember)),
+    };
+    let (_, effects) = run(state, vec![not_member(a), not_member(b)]);
+    assert_eq!(refreshed(&effects), vec![app(1)]);
 }

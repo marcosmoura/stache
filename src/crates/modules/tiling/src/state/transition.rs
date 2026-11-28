@@ -1647,7 +1647,8 @@ fn completion(state: &mut TilingState, result: CompletionResult, fx: &mut Vec<Ef
                 }
                 // Alive but unlisted: the owner reports the suspension itself.
                 SnapshotOutcome::Stale(StaleReason::Suspended) => {}
-                SnapshotOutcome::Stale(_) => {
+                SnapshotOutcome::Stale(reason) => {
+                    refresh_after_departure(state, token.application(), reason);
                     if !state.windows.get(&token).is_some_and(|window| window.suspended) {
                         destroy_or_depart(state, token);
                     }
@@ -1679,6 +1680,9 @@ fn completion(state: &mut TilingState, result: CompletionResult, fx: &mut Vec<Ef
             revision,
             outcome,
         } => {
+            if let super::WindowActionOutcome::Stale(reason) = outcome {
+                refresh_after_departure(state, window.application(), reason);
+            }
             frames::complete(state, window, (plan_sequence, revision), &outcome, fx);
         }
         // The result lives in the shared visibility control; the actor shell
@@ -1825,6 +1829,30 @@ fn apply_displays(state: &mut TilingState, layout: &DisplayLayout) {
     assign_unassigned(state);
     if changed {
         frames::note_display_change(state);
+        // macOS shuffles windows while it reconfigures displays and may
+        // transiently drop them from `AXWindows`: list every tracked
+        // application again (coalesced in the unconfirmed set).
+        let tracked: Vec<ApplicationId> =
+            state.apps.iter().filter(|(_, r)| r.tracked).map(|(app, _)| *app).collect();
+        for application in tracked {
+            mark(state, Scope::App(application), Cause::DisplayChanged);
+        }
+    }
+}
+
+/// A window read or write answered that the window left its application
+/// (`NotMember`) or is gone (`Destroyed`): list its application again when it
+/// is still tracked, so a live window is re-adopted under a fresh token. One
+/// queued refresh per application (the unconfirmed set coalesces).
+pub(super) fn refresh_after_departure(
+    state: &mut TilingState,
+    application: ApplicationId,
+    reason: StaleReason,
+) {
+    if matches!(reason, StaleReason::NotMember | StaleReason::Destroyed)
+        && state.apps.get(&application).is_some_and(|r| r.tracked)
+    {
+        mark(state, Scope::App(application), Cause::Departed);
     }
 }
 

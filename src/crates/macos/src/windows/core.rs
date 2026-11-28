@@ -1309,7 +1309,12 @@ impl<S: WindowSystem> Core<S> {
         }
         // Not a member any more: suspend it while its element lives, retire the
         // token otherwise, and tell the consumer.
-        let kinds = depart::<S>(system, window.adapter(), window.epoch(), app, index);
+        let liveness = element_alive::<S>(system, &app.windows[index]);
+        if let Liveness::Unknown(error) = liveness {
+            rt.note_error(error);
+            return Err(Invalid::Unverified(error));
+        }
+        let kinds = depart::<S>(window.adapter(), window.epoch(), app, index, liveness);
         let suspended = app.windows.iter().any(|held| held.serial == window.serial());
         for kind in kinds {
             rt.emit(kind);
@@ -2131,24 +2136,46 @@ fn retire_step<S: WindowSystem>(
             origin: SnapshotOrigin::Enumeration,
         });
     } else {
-        for kind in depart::<S>(system, adapter, epoch, app, index) {
+        let liveness = element_alive::<S>(system, &app.windows[index]);
+        for kind in depart::<S>(adapter, epoch, app, index, liveness) {
             rt.emit(kind);
         }
     }
     false
 }
 
-/// Whether a tracked window's element is still alive: a bounded read of its
-/// role succeeds and its `CGWindowID` is still the one it had.
-fn element_alive<S: WindowSystem>(system: &S, held: &Tracked<Element<S>>) -> bool {
+/// Whether a tracked window's element is still alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Liveness {
+    /// A bounded role read succeeded and the `CGWindowID` (when held) matches.
+    Alive,
+    /// The role read answered `InvalidElement`, or the `CGWindowID` was read
+    /// and differs from the held one.
+    Dead,
+    /// Liveness could not be decided (a timeout, `CannotComplete`, another
+    /// error, or a failed `CGWindowID` read). Nothing may be retired on this.
+    Unknown(AxError),
+}
+
+/// Probes a tracked window's element: a bounded read of its role and of its
+/// `CGWindowID`. Only definite evidence answers [`Liveness::Dead`].
+fn element_alive<S: WindowSystem>(system: &S, held: &Tracked<Element<S>>) -> Liveness {
     let ax = system.ax();
-    if ax.set_messaging_timeout(&held.element, ELEMENT_TIMEOUT).is_err() {
-        return false;
+    if let Err(error) = ax.set_messaging_timeout(&held.element, ELEMENT_TIMEOUT) {
+        return Liveness::Unknown(error);
     }
-    if ax.window_string(&held.element, WindowString::Role).is_err() {
-        return false;
+    match ax.window_string(&held.element, WindowString::Role) {
+        Ok(_) => {}
+        Err(AxError::InvalidElement) => return Liveness::Dead,
+        Err(error) => return Liveness::Unknown(error),
     }
-    held.cg.is_none_or(|cg| ax.window_id(&held.element) == Ok(cg))
+    let Some(cg) = held.cg else { return Liveness::Alive };
+    match ax.window_id(&held.element) {
+        Ok(id) if id == cg => Liveness::Alive,
+        Ok(_) => Liveness::Dead,
+        Err(crate::ax::WindowIdError::Ax(error)) => Liveness::Unknown(error),
+        Err(_) => Liveness::Unknown(AxError::CannotComplete),
+    }
 }
 
 /// What a tracked window absent from `AXWindows` becomes.
@@ -2157,17 +2184,21 @@ fn element_alive<S: WindowSystem>(system: &S, held: &Tracked<Element<S>>) -> boo
 /// it is **suspended**, its element and registrations stay retained and no
 /// destroy is reported. A dead element is retired and reported `Destroyed`. At
 /// most [`MAX_SUSPENDED_PER_APPLICATION`] windows stay suspended; the oldest
-/// beyond that is retired.
+/// beyond that is retired. An undecidable liveness ([`Liveness::Unknown`])
+/// leaves the window tracked and unchanged, with no event, for a later listing.
 fn depart<S: WindowSystem>(
-    system: &S,
     adapter: AdapterId,
     epoch: RuntimeEpoch,
     app: &mut AppState<S>,
     index: usize,
+    liveness: Liveness,
 ) -> Vec<WindowEventKind> {
     let id = app.id;
     let token = |serial: u64| WindowInstance::new(adapter, epoch, id, serial);
-    if element_alive::<S>(system, &app.windows[index]) {
+    if let Liveness::Unknown(_) = liveness {
+        return Vec::new();
+    }
+    if liveness == Liveness::Alive {
         if app.windows[index].suspended.is_some() {
             return Vec::new();
         }
@@ -2234,8 +2265,8 @@ fn suspend_unlisted<S: WindowSystem>(
         let Some(index) = app.windows.iter().position(|held| held.serial == serial) else {
             continue;
         };
-        if element_alive::<S>(system, &app.windows[index]) {
-            kinds.extend(depart::<S>(system, adapter, epoch, app, index));
+        if element_alive::<S>(system, &app.windows[index]) == Liveness::Alive {
+            kinds.extend(depart::<S>(adapter, epoch, app, index, Liveness::Alive));
         }
     }
     kinds

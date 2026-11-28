@@ -155,6 +155,8 @@ struct Desktop {
     /// Whether each application is visible, as the system would see it.
     shown: Vec<bool>,
     serial: u64,
+    /// Every window the fake system listed, to answer a refresh with.
+    listed: Vec<stache_macos::windows::WindowSnapshot>,
     /// Applications whose focused window the fake system already reports.
     focus_scripted: std::collections::BTreeSet<usize>,
     /// The frontmost application, as the system sees it.
@@ -272,6 +274,7 @@ impl Desktop {
             late: Vec::new(),
             shown: vec![true; APPS.len()],
             serial: 0,
+            listed: Vec::new(),
             focus_scripted: std::collections::BTreeSet::new(),
             frontmost,
             successor: None,
@@ -422,6 +425,7 @@ impl Desktop {
             self.rig.backend.script_focused(self.ids[app], token);
         }
         let snapshot = self.snapshot_of(token, title, subrole, size);
+        self.listed.push(snapshot.clone());
         if self.bounds
             && let Some(cg) = snapshot.cg_window_id
         {
@@ -2984,6 +2988,7 @@ fn reload_moving_the_focused_window_to_a_visible_workspace_keeps_the_focus() {
         ],
     ))));
     desk.settle();
+    desk.relist();
     assert_eq!(desk.published_focus_window(), Some(ghostty));
     let mark = desk.focus_mark();
     desk.reload(
@@ -3046,6 +3051,37 @@ impl Desktop {
                 crate::test_support::display(2, false, Some(60.0), 1920.0),
             ],
         ))));
+        self.settle();
+        self.relist();
+    }
+
+    /// Answers the refreshes a display change queues: every still-tracked
+    /// window is listed again at its current frame, then each enumeration
+    /// completes.
+    fn relist(&mut self) {
+        let snap = self.snap();
+        for listed in &self.listed {
+            let Some(window) = snap.windows.iter().find(|w| w.token == listed.window) else {
+                continue;
+            };
+            let mut snapshot = listed.clone();
+            if let Some(actual) = window.observed.frame {
+                snapshot.frame = FrameRead {
+                    position: AxReading::Value(AxPoint { x: actual.x, y: actual.y }),
+                    size: AxReading::Value(AxSize {
+                        width: actual.width,
+                        height: actual.height,
+                    }),
+                };
+            }
+            self.rig.push(WindowEventKind::Snapshot {
+                snapshot,
+                origin: SnapshotOrigin::Enumeration,
+            });
+        }
+        for id in self.ids.clone() {
+            self.rig.complete(id);
+        }
         self.settle();
     }
 

@@ -1336,6 +1336,57 @@ fn a_window_that_left_the_window_list_is_stale_before_any_send() {
 }
 
 #[test]
+fn an_unlisted_window_whose_liveness_is_unknown_stays_tracked() {
+    let mut h = H::new();
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 2);
+    h.events();
+    // A display reconfiguration: AXWindows briefly omits the window and its
+    // role read cannot complete.
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![nodes[0]]));
+    h.ax.edit(nodes[1], |n| {
+        n.strings.insert(WindowString::Role, Err(AxError::CannotComplete));
+    });
+    assert_eq!(
+        h.act(tokens[1], frame(1.0)),
+        WindowActionOutcome::NotIssued(NotIssuedReason::MembershipUnverified(
+            AxError::CannotComplete
+        ))
+    );
+    assert!(
+        !h.events().iter().any(|e| matches!(e.kind, WindowEventKind::Window {
+            change: WindowChange::Destroyed | WindowChange::Suspended,
+            ..
+        }))
+    );
+    // Listed again with a readable role: the same token works.
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![nodes[0], nodes[1]]));
+    h.ax.edit(nodes[1], |n| {
+        n.strings.insert(WindowString::Role, Ok("AXWindow".to_owned()));
+    });
+    assert!(matches!(
+        h.act(tokens[1], frame(1.0)),
+        WindowActionOutcome::Issued { .. }
+    ));
+}
+
+#[test]
+fn an_unlisted_window_whose_cg_id_changed_is_retired() {
+    let mut h = H::new();
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 2);
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![nodes[0]]));
+    h.ax.edit(nodes[1], |n| n.window_id = Ok(9_999));
+    assert_eq!(
+        h.act(tokens[1], frame(1.0)),
+        WindowActionOutcome::Stale(StaleReason::NotMember)
+    );
+    assert!(
+        h.events().iter().any(|e| matches!(e.kind, WindowEventKind::Window {
+        window,
+        change: WindowChange::Destroyed,
+    } if window == tokens[1]))
+    );
+}
+#[test]
 fn a_reused_cg_window_id_never_revives_a_destroyed_token() {
     let mut h = H::new();
     let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 1);

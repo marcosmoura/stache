@@ -93,6 +93,32 @@ impl Fixture {
 
     pub(super) fn enable(&mut self) -> Vec<Effect> { self.apply(Input::FrameWrites(true)) }
 
+    /// Answers the application's refresh: lists `window` (at its current
+    /// frame), then completes the enumeration.
+    fn relist(&mut self, window: WindowInstance) -> Vec<Effect> {
+        let mut snap = snapshot(window, "w", u32::try_from(window.serial()).expect("serial"));
+        if let Some(frame) = self.state.windows.get(&window).and_then(|w| w.observed.frame) {
+            snap.frame = stache_macos::ax::FrameRead {
+                position: stache_macos::ax::AxReading::Value(stache_macos::ax::AxPoint {
+                    x: frame.x,
+                    y: frame.y,
+                }),
+                size: stache_macos::ax::AxReading::Value(stache_macos::ax::AxSize {
+                    width: frame.width,
+                    height: frame.height,
+                }),
+            };
+        }
+        let listed = self.feed.input(stache_macos::windows::WindowEventKind::Snapshot {
+            snapshot: snap,
+            origin: stache_macos::windows::SnapshotOrigin::Enumeration,
+        });
+        let mut effects = self.apply(listed);
+        let complete = self.feed.complete(window.application());
+        effects.extend(self.apply(complete));
+        effects
+    }
+
     pub(super) fn stamp(&self) -> Stamp { self.feed.stamp }
 
     pub(super) fn revision(&self) -> u64 { self.state.config_revision }
@@ -420,6 +446,21 @@ fn proven_no_send_is_a_typed_reason_and_not_retried() {
     ));
 }
 
+#[test]
+fn a_not_member_frame_ack_relists_the_application() {
+    let mut fixture = Fixture::single();
+    let window = fixture.windows[0];
+    let write = writes(&fixture.enable())[0];
+    let effects = fixture.ack(
+        window,
+        write.plan,
+        WindowActionOutcome::Stale(StaleReason::NotMember),
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Refresh { application, .. } if *application == window.application()
+    )));
+}
 // ----------------------------------------------------------------- plans
 
 #[test]
@@ -550,13 +591,14 @@ fn a_changed_config_or_topology_target_creates_a_new_attempt() {
         screen(1, true, 0.0, 0.0, 1920.0, 1080.0, 25.0),
         screen(2, false, 1920.0, 0.0, 1280.0, 720.0, 25.0),
     ]);
-    assert!(writes_of(&fixture.apply(Input::Displays(Arc::new(layout)))).is_empty());
+    // A real display change relists the application before anything is written.
+    let mut effects = fixture.apply(Input::Displays(Arc::new(layout)));
+    effects.extend(fixture.relist(window));
+    assert!(writes_of(&effects).is_empty());
     // A different primary size moves it.
     let layout = DisplayLayout::new(vec![screen(1, true, 0.0, 0.0, 1440.0, 900.0, 25.0)]);
-    assert_eq!(
-        writes_of(&fixture.apply(Input::Displays(Arc::new(layout)))).len(),
-        1
-    );
+    assert!(writes_of(&fixture.apply(Input::Displays(Arc::new(layout)))).is_empty());
+    assert_eq!(writes_of(&fixture.relist(window)).len(), 1);
 }
 
 #[test]
