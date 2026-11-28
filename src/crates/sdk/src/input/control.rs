@@ -29,11 +29,19 @@ pub const CALLBACK_SOFT_TARGET: Duration = Duration::from_millis(1);
 
 /// Consecutive slow callbacks after which a passive observer becomes inert.
 ///
-/// A handler becomes inert on its first slow callback (it holds up input); an
-/// observer cannot, and one preemption of the tap thread or one contended lock
-/// must not silence it for the rest of the run. Any callback within the target
-/// resets the streak.
+/// One preemption of the tap thread or one contended lock must not silence an
+/// observer for the rest of the run. Any callback within the target resets the
+/// streak.
 pub const OBSERVER_SLOW_STREAK: u32 = 8;
+
+/// Consecutive slow callbacks after which a handler becomes inert.
+///
+/// Shorter than [`OBSERVER_SLOW_STREAK`] because a handler holds up input, but
+/// more than one: the target is wall time measured around the call, so a
+/// preempted tap thread on a loaded machine is slow without the handler being
+/// so, and an inert handler stays silent for the rest of the run. Any callback
+/// within the target resets the streak.
+pub const HANDLER_SLOW_STREAK: u32 = 3;
 
 /// Bound on explicit cleanup or re-enable retries per failure episode.
 pub const MAX_RETRY_ATTEMPTS: u32 = 3;

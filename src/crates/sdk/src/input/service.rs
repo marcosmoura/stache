@@ -582,6 +582,7 @@ impl InputService {
             work: spec.work,
             handler,
             health: Health::default(),
+            slow_streak: std::sync::atomic::AtomicU32::new(0),
         });
         self.diagnose_overlaps(&control, &entry);
         control.reservations.insert(id.revision, (owner, reservation));
@@ -861,6 +862,7 @@ impl InputService {
             work: old.work,
             handler: Arc::clone(&old.handler),
             health: Health::default(),
+            slow_streak: std::sync::atomic::AtomicU32::new(0),
         });
         old.health.mark(InertReason::Replaced);
         control.reservations.remove(&id.revision);

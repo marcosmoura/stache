@@ -1421,23 +1421,45 @@ fn panic_on_release_keeps_ledger_cleanup() {
     );
 }
 
+/// One slow handler callback (a preempted tap thread on a loaded machine) must
+/// not silence a handler for the rest of the run; only a short streak does.
 #[test]
-fn slow_returned_callback_inhibits_future_delivery() {
+fn slow_returned_callbacks_inhibit_future_delivery_after_a_streak() {
+    assert_eq!(HANDLER_SLOW_STREAK, 3, "the steps below count three callbacks");
     let rig = rig();
     let recorder = Recorder::suppressing();
-    *recorder.advance.lock().unwrap_or_else(PoisonError::into_inner) = Some((
-        Arc::clone(&rig.clock),
-        CALLBACK_SOFT_TARGET + Duration::from_micros(1),
-    ));
+    let slow = CALLBACK_SOFT_TARGET + Duration::from_micros(1);
+    let pace = |by: Duration| {
+        *recorder.advance.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((Arc::clone(&rig.clock), by));
+    };
+    pace(slow);
     let sub = handler(&rig, &recorder, any_key(), 1);
-    // The returned decision is honored; delivery stops afterwards.
+    // Two slow callbacks: each decision is honored and delivery continues.
+    assert_eq!(sup(&rig, down(A)), Disposition::Suppress);
+    assert_eq!(sup(&rig, up(A)), Disposition::Suppress);
+    assert_eq!(sub.inert_reason(), None, "a short streak keeps delivering");
+    // A callback within the target resets the streak.
+    pace(Duration::ZERO);
+    assert_eq!(sup(&rig, down(A)), Disposition::Suppress);
+    assert_eq!(sup(&rig, up(A)), Disposition::Suppress);
+    pace(slow);
+    assert_eq!(sup(&rig, down(A)), Disposition::Suppress);
+    assert_eq!(sup(&rig, up(A)), Disposition::Suppress);
+    assert_eq!(sub.inert_reason(), None);
+    // The third slow callback in a row makes the handler inert; its decision
+    // still stands.
     assert_eq!(sup(&rig, down(A)), Disposition::Suppress);
     assert_eq!(sub.inert_reason(), Some(InertReason::Slow));
-    assert_eq!(rig.service.counters().slow_callbacks, 1);
     assert!(rig.service.diagnostics().iter().any(|d| matches!(d, InputDiagnostic::CallbackSlow { elapsed, .. } if *elapsed > CALLBACK_SOFT_TARGET)));
-    assert_eq!(sup(&rig, up(A)), Disposition::Suppress);
+    let delivered = recorder.count();
+    assert_eq!(
+        sup(&rig, up(A)),
+        Disposition::Suppress,
+        "the press stays suppressed"
+    );
     assert_eq!(sup(&rig, down(KeyCode(1))), Disposition::Pass);
-    assert_eq!(recorder.count(), 1);
+    assert_eq!(recorder.count(), delivered);
 }
 
 /// A passive observer whose callback advances the clock by `by` per event.

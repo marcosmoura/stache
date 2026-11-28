@@ -507,14 +507,16 @@ fn a_slow_callback_goes_inert_but_leaves_the_press_tombstoned() {
     rig.clock.set_on_now(Some(Arc::new(move || {
         service_clock.advance(Duration::from_millis(50));
     })));
+    // `HANDLER_SLOW_STREAK` slow callbacks in a row: the down, its repeat and
+    // its up.
     assert_eq!(rig.q_down(), Disposition::Suppress, "the claim itself stands");
-    rig.clock.set_on_now(None);
     assert_eq!(rig.q_repeat(), Disposition::Suppress);
     assert_eq!(
         rig.q_up(),
         Disposition::Suppress,
         "the tombstone swallows the up"
     );
+    rig.clock.set_on_now(None);
     assert_eq!(rig.input.ledger_len(), 0);
     // The handler is inert now: a new down passes.
     assert_eq!(rig.q_down(), Disposition::Pass);

@@ -187,6 +187,8 @@ pub(crate) struct HandlerEntry {
     pub(crate) work: WorkRequirement,
     pub(crate) handler: Arc<dyn InputHandler>,
     pub(crate) health: Health,
+    /// Consecutive callbacks over the soft target.
+    pub(crate) slow_streak: std::sync::atomic::AtomicU32,
 }
 
 pub(crate) struct ObserverEntry {
