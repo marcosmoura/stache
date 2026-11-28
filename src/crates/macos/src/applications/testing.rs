@@ -185,6 +185,15 @@ type FakeDelivery = (Arc<dyn Fn(ApplicationId) + Send + Sync>, ApplicationId);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FakeAppKey(u64);
 
+/// One send recorded by [`FakeApplicationBackend::sends`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FakeSend {
+    /// A hide or unhide.
+    Visibility(FakeAppKey, VisibilityOperation),
+    /// An exact-instance activation.
+    Activate(FakeAppKey),
+}
+
 /// One notification delivery captured from an installed observation.
 ///
 /// It mirrors a native block that has already been copied by the notification
@@ -289,6 +298,8 @@ struct FakeState {
     fail_lifecycle_unobserve: AtomicUsize,
     lifecycle_removals: AtomicUsize,
     visibility_requests: Mutex<Vec<(FakeAppKey, VisibilityOperation)>>,
+    /// Hide, unhide and exact activation sends together, in send order.
+    sends: Mutex<Vec<FakeSend>>,
     visibility_attempts: AtomicUsize,
     refuse_visibility: AtomicBool,
     visibility_preflight_barrier: Mutex<Option<Arc<FakeBarrier>>>,
@@ -901,6 +912,11 @@ impl FakeApplicationBackend {
         lock(&self.state.visibility_requests).clone()
     }
 
+    /// Every hide, unhide and exact activation the backend sent, in one list
+    /// in send order.
+    #[must_use]
+    pub fn sends(&self) -> Vec<FakeSend> { lock(&self.state.sends).clone() }
+
     /// The number of hide/unhide attempts reaching the backend, including stale,
     /// cancelled and expired ones.
     #[must_use]
@@ -1390,6 +1406,7 @@ impl ApplicationBackend for FakeApplicationBackend {
                 barrier.enter();
             }
             lock(&self.state.visibility_requests).push((key, operation));
+            lock(&self.state.sends).push(FakeSend::Visibility(key, operation));
             if self.state.refuse_visibility.load(Ordering::SeqCst) {
                 return VisibilityOutcome::Refused;
             }
@@ -1623,6 +1640,7 @@ impl ApplicationBackend for FakeApplicationBackend {
                 barrier.enter();
             }
             lock(&self.state.exact_activation_requests).push(key);
+            lock(&self.state.sends).push(FakeSend::Activate(key));
             if self.state.refuse_exact_activation.load(Ordering::SeqCst) {
                 ActivationOutcome::Refused
             } else {

@@ -452,6 +452,41 @@ fn last_visible(state: &TilingState, out: &VisibilityRequirement) -> Option<Appl
     (!blocked && others_hidden).then_some(front)
 }
 
+/// Of `hides`, the hides a switch sends together before it shows anything, the
+/// one macOS would refuse because it would leave no visible regular
+/// application, or `None` when something stays visible.
+///
+/// Visible here means showing something now: not skipped, not reported
+/// hidden, not held hidden by the runtime, and either Finder (a shown Finder
+/// counts without a window) or an application with a tracked window. The
+/// frontmost application counts by the same test (its own hide goes later).
+/// An application without any window, even a frontmost one, does not count:
+/// it shows nothing, so macOS may still refuse the last hide. Applications
+/// shown later in the same batch do not count either. The hides go out in
+/// order, so the last visible one of `hides` is the one refused.
+#[must_use]
+pub fn last_of_early_hides(state: &TilingState, hides: &[ApplicationId]) -> Option<ApplicationId> {
+    let shows_something = |application: ApplicationId| {
+        state.apps.get(&application).is_some_and(|record| {
+            !record.skipped
+                && !record.hidden
+                && (record.info.bundle_id.eq_ignore_ascii_case(FINDER_BUNDLE_ID)
+                    || state.windows.values().any(|window| window.application == application))
+        })
+    };
+    let stays_visible = state.apps.keys().any(|application| {
+        !hides.contains(application)
+            && !state.owned_hidden.contains(application)
+            && shows_something(*application)
+    });
+    if stays_visible {
+        return None;
+    }
+    // A hide candidate may be held by the runtime (an earlier hide of it was
+    // refused or is re-armed) and still be on screen.
+    hides.iter().rev().copied().find(|application| shows_something(*application))
+}
+
 /// Finder's bundle identifier: the desktop host.
 const FINDER_BUNDLE_ID: &str = "com.apple.finder";
 

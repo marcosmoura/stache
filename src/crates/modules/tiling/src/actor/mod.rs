@@ -364,7 +364,11 @@ impl EffectEnv {
                 });
             }
             Effect::CancelFrame { window } => self.frames.cancel(window),
-            Effect::HideApps { stamp, ref applications } => {
+            Effect::HideApps {
+                stamp,
+                ref applications,
+                defer_fallback,
+            } => {
                 // Every application's borders hide first, all at once, and the
                 // effects thread waits at most `BORDER_HIDE_WAIT` in total for
                 // the main thread to order them out. The hides are never
@@ -372,14 +376,28 @@ impl EffectEnv {
                 if let Some(route) = &self.borders {
                     let _ = route.hide_applications_bounded(applications);
                 }
-                let sent = self.visibility.execute_hides(&self.exec(stamp), applications);
-                for (&application, sent) in applications.iter().zip(sent) {
-                    // A hide that provably did not go out must not leave the
-                    // borders gated until a shown observation that never comes.
-                    if !sent && let Some(route) = &self.borders {
-                        route.note_application_shown(application);
+                let exec = self.exec(stamp);
+                if defer_fallback {
+                    // A refused hide's fallback waits for the batch's
+                    // `HideFallback`, queued after the shows.
+                    let sent = self.visibility.execute_public_hides(&exec, applications);
+                    for (&application, sent) in applications.iter().zip(sent) {
+                        if let Some(sent) = sent {
+                            self.hide_finished(stamp, application, sent);
+                        }
                     }
-                    self.complete(stamp, CompletionResult::Visibility(application));
+                } else {
+                    let sent = self.visibility.execute_hides(&exec, applications);
+                    for (&application, sent) in applications.iter().zip(sent) {
+                        self.hide_finished(stamp, application, sent);
+                    }
+                }
+            }
+            Effect::HideFallback { stamp } => {
+                for (application, sent) in
+                    self.visibility.execute_deferred_fallbacks(&self.exec(stamp))
+                {
+                    self.hide_finished(stamp, application, sent);
                 }
             }
             Effect::UnhideApp { stamp, application } => {
@@ -409,6 +427,26 @@ impl EffectEnv {
         }
     }
 
+    /// One hide's outcome is known: completes it.
+    fn hide_finished(&self, stamp: Stamp, application: ApplicationId, sent: bool) {
+        // A hide that provably did not go out must not leave the borders gated
+        // until a shown observation that never comes.
+        if !sent && let Some(route) = &self.borders {
+            route.note_application_shown(application);
+        }
+        self.complete(stamp, CompletionResult::Visibility(application));
+    }
+
+    /// The kept hide fallbacks will never run: each refused hide is reported
+    /// not sent and its borders are released.
+    pub fn abandon_deferred_fallbacks(&self) {
+        for application in self.visibility.abandon_deferred_fallbacks() {
+            if let Some(route) = &self.borders {
+                route.note_application_shown(application);
+            }
+        }
+    }
+
     fn exec(&self, stamp: Stamp) -> Exec<'_> {
         Exec {
             actions: self.actions.as_deref(),
@@ -429,6 +467,7 @@ impl EffectEnv {
                     self.visibility.cancel_planned(Planned::Hide(application));
                 }
             }
+            Effect::HideFallback { .. } => self.abandon_deferred_fallbacks(),
             Effect::UnhideApp { application, .. } => {
                 self.visibility.cancel_planned(Planned::Unhide(application));
             }
@@ -526,6 +565,8 @@ impl ThreadRunner {
                         effects_pool.focus_finished(window.application());
                     }
                 }
+                // A batch whose `HideFallback` never came: nothing runs them.
+                env.abandon_deferred_fallbacks();
             });
         let worker = match worker {
             Ok(worker) => worker,
@@ -703,6 +744,13 @@ pub struct Engine {
     /// Backoff of the unresolved focus read of the active application, keyed
     /// by the state's `PendingFocus::reread`.
     focus_reread: Option<FocusReread>,
+    /// This turn's `Focus` effects (and the focus reads of their applications
+    /// queued after them), sent within the turn's visibility batch: after the
+    /// hides of the applications that are not frontmost.
+    deferred_focus: Vec<Effect>,
+    /// A batch kept hide fallbacks whose `HideFallback` could not be queued:
+    /// the next turn queues it.
+    fallback_owed: bool,
     diag: Diag,
 }
 
@@ -763,6 +811,94 @@ const fn observes_geometry(input: &Input) -> bool {
     }
 }
 
+/// One item of a turn's visibility batch, in send order.
+#[derive(Clone, Debug, PartialEq)]
+enum Outgoing {
+    /// One `HideApps` of these applications.
+    Hides(Vec<ApplicationId>),
+    /// A planned unhide or desktop host activation.
+    Show(Planned),
+    /// A held-back transition effect (`Focus`, or a focus read after it).
+    Transition(Effect),
+}
+
+/// Orders one turn's planned requests and held-back focus effects:
+///
+/// 1. the hides of every application that is not `frontmost`, together;
+/// 2. what makes the target frontmost: the unhide of a windowless desktop host
+///    (it shows nothing), the desktop host activation, then each `Focus`
+///    preceded by the planned unhide of its application;
+/// 3. the hide of `frontmost`, after the activation, so macOS does not pick
+///    another application to activate, together with the hide of `last`;
+/// 4. every remaining unhide.
+///
+/// `last` is the hide macOS would refuse in step 1 because nothing else stays
+/// visible (see [`crate::workspaces::last_of_early_hides`]). It moves to step
+/// 3 when an unhide goes out before that point; otherwise it goes right after
+/// the first remaining unhide, so something is shown before it (or last, when
+/// the batch shows nothing at all).
+fn order_batch(
+    planned: Vec<Planned>,
+    focus: Vec<Effect>,
+    frontmost: Option<ApplicationId>,
+    last: Option<ApplicationId>,
+    host: &dyn Fn(ApplicationId) -> bool,
+) -> Vec<Outgoing> {
+    let mut hides = Vec::new();
+    let mut front_hide = Vec::new();
+    let mut last_hide = None;
+    let mut activations = Vec::new();
+    let mut unhides = Vec::new();
+    for request in planned {
+        match request {
+            Planned::Hide(application) if Some(application) == frontmost => {
+                front_hide.push(application);
+            }
+            Planned::Hide(application) if Some(application) == last => {
+                last_hide = Some(application);
+            }
+            Planned::Hide(application) => hides.push(application),
+            Planned::Activate(_) => activations.push(request),
+            Planned::Unhide(_) => unhides.push(request),
+        }
+    }
+    let mut batch = Vec::new();
+    if !hides.is_empty() {
+        batch.push(Outgoing::Hides(hides));
+    }
+    let (host_unhides, mut unhides): (Vec<_>, Vec<_>) = unhides
+        .into_iter()
+        .partition(|request| matches!(request, Planned::Unhide(application) if host(*application)));
+    batch.extend(host_unhides.into_iter().map(Outgoing::Show));
+    batch.extend(activations.into_iter().map(Outgoing::Show));
+    for effect in focus {
+        if let Effect::Focus { window, .. } = &effect
+            && let Some(index) = unhides
+                .iter()
+                .position(|request| *request == Planned::Unhide(window.application()))
+        {
+            batch.push(Outgoing::Show(unhides.remove(index)));
+        }
+        batch.push(Outgoing::Transition(effect));
+    }
+    let shown = |batch: &[Outgoing]| {
+        batch.iter().any(|item| matches!(item, Outgoing::Show(Planned::Unhide(_))))
+    };
+    let mut unhides = unhides.into_iter();
+    if let Some(application) = last_hide.take_if(|_| shown(&batch)) {
+        front_hide.push(application);
+    }
+    if !front_hide.is_empty() {
+        batch.push(Outgoing::Hides(front_hide));
+    }
+    if let Some(application) = last_hide {
+        batch.extend(unhides.next().map(Outgoing::Show));
+        batch.push(Outgoing::Hides(vec![application]));
+    }
+    batch.extend(unhides.map(Outgoing::Show));
+    batch
+}
+
 const fn effect_stamp(effect: &Effect) -> Option<Stamp> {
     match effect {
         Effect::Track { stamp, .. }
@@ -773,6 +909,7 @@ const fn effect_stamp(effect: &Effect) -> Option<Stamp> {
         | Effect::Untrack { stamp, .. }
         | Effect::ListApplications { stamp }
         | Effect::HideApps { stamp, .. }
+        | Effect::HideFallback { stamp }
         | Effect::UnhideApp { stamp, .. }
         | Effect::ActivateApp { stamp, .. }
         | Effect::Focus { stamp, .. }
@@ -815,6 +952,8 @@ impl Engine {
             track_retry: BTreeMap::new(),
             incomplete: BTreeMap::new(),
             focus_reread: None,
+            deferred_focus: Vec::new(),
+            fallback_owed: false,
             diag: Diag::default(),
         }
     }
@@ -1394,12 +1533,16 @@ impl Engine {
         self.border_side.as_mut().and_then(|side| side.tick(now))
     }
 
-    /// Plans hides and unhides from the visibility requirement and queues them.
-    /// Requirement-driven only: one request per application per turn, so a hide
-    /// and an unhide of the same application never share a transition.
-    /// Returns when the actor must wake to resolve a lost notification.
-    fn reconcile_visibility(&self, now: Instant) -> Option<Instant> {
-        let (Some(visibility), Some(state)) = (&self.visibility, &self.state) else {
+    /// Plans hides and unhides from the visibility requirement and queues them,
+    /// with this turn's held-back focus effects, in one ordered batch (see
+    /// [`order_batch`]). Requirement-driven only: one request per application
+    /// per turn, so a hide and an unhide of the same application never share a
+    /// transition. Returns when the actor must wake to resolve a lost
+    /// notification.
+    fn reconcile_visibility(&mut self, now: Instant) -> Option<Instant> {
+        let focus = std::mem::take(&mut self.deferred_focus);
+        let (Some(visibility), Some(state)) = (self.visibility.clone(), &self.state) else {
+            self.dispatch_all(focus);
             return None;
         };
         let stamp = state.stamp();
@@ -1407,35 +1550,64 @@ impl Engine {
         let requirement = visibility_requirement(state);
         let live = |application| state.apps.contains_key(&application);
         let planned = visibility.plan(&requirement, &live, enabled, now);
-        let stamp = stamp?;
+        let Some(stamp) = stamp else {
+            self.dispatch_all(focus);
+            return None;
+        };
         self.diag.planned(state, &planned);
         self.diag.kept_last(state, requirement.kept_last);
-        // Planned order puts the hides last; they go out as one batch after
-        // the unhides and activations, in their planned order.
-        let mut hides = Vec::new();
-        for request in planned {
-            let effect = match request {
-                Planned::Hide(application) => {
-                    hides.push(application);
-                    continue;
+        let host = |application| requirement.app(application).is_some_and(|app| app.host);
+        let early: Vec<ApplicationId> = planned
+            .iter()
+            .filter_map(|request| match request {
+                Planned::Hide(application) if state.active_application != Some(*application) => {
+                    Some(*application)
                 }
-                Planned::Unhide(application) => Effect::UnhideApp { stamp, application },
-                Planned::Activate(application) => Effect::ActivateApp { stamp, application },
-            };
-            if let Err(error) = self.runner.submit(effect) {
-                visibility.cancel_planned(request);
-                self.note_runner_error(error);
+                _ => None,
+            })
+            .collect();
+        let last = crate::workspaces::last_of_early_hides(state, &early);
+        let batch = order_batch(planned, focus, state.active_application, last, &host);
+        let mut kept_fallbacks = false;
+        for item in batch {
+            match item {
+                Outgoing::Hides(applications) => {
+                    let effect = Effect::HideApps {
+                        stamp,
+                        applications: applications.clone(),
+                        defer_fallback: true,
+                    };
+                    match self.runner.submit(effect) {
+                        Ok(()) => kept_fallbacks = true,
+                        Err(error) => {
+                            for application in applications {
+                                visibility.cancel_planned(Planned::Hide(application));
+                            }
+                            self.note_runner_error(error);
+                        }
+                    }
+                }
+                Outgoing::Show(request) => {
+                    let effect = match request {
+                        Planned::Unhide(application) => Effect::UnhideApp { stamp, application },
+                        Planned::Activate(application) => {
+                            Effect::ActivateApp { stamp, application }
+                        }
+                        Planned::Hide(_) => continue,
+                    };
+                    if let Err(error) = self.runner.submit(effect) {
+                        visibility.cancel_planned(request);
+                        self.note_runner_error(error);
+                    }
+                }
+                Outgoing::Transition(effect) => self.dispatch_one(effect),
             }
         }
-        if !hides.is_empty() {
-            let effect = Effect::HideApps {
-                stamp,
-                applications: hides.clone(),
-            };
-            if let Err(error) = self.runner.submit(effect) {
-                for application in hides {
-                    visibility.cancel_planned(Planned::Hide(application));
-                }
+        // The fallbacks of refused hides go last, after every show.
+        if kept_fallbacks || self.fallback_owed {
+            let submitted = self.runner.submit(Effect::HideFallback { stamp });
+            self.fallback_owed = submitted.is_err();
+            if let Err(error) = submitted {
                 self.note_runner_error(error);
             }
         }
@@ -1449,44 +1621,65 @@ impl Engine {
         }
     }
 
-    fn dispatch(&self, effects: Vec<Effect>) {
+    /// Queues a transition's effects. A `Focus`, and a focus read of its
+    /// application queued after it, is held back for the turn's visibility
+    /// batch (see [`Self::reconcile_visibility`]).
+    fn dispatch(&mut self, effects: Vec<Effect>) {
         for effect in effects {
-            if let Effect::CancelFrame { window } = effect {
-                if let Some(frames) = &self.frames {
-                    frames.cancel(window);
-                }
-                continue;
-            }
-            let Some(stamp) = effect_stamp(&effect) else { continue };
-            if let (Effect::Focus { .. }, Some(visibility)) = (&effect, &self.visibility) {
-                visibility.note_focus_dispatched();
-            }
-            let frame = match (&effect, &self.frames) {
-                (Effect::WriteFrame { window, plan_sequence, .. }, Some(frames)) => {
-                    frames.note_dispatched(*window, *plan_sequence);
-                    Some((Arc::clone(frames), *window, *plan_sequence))
-                }
-                _ => None,
+            let held = match &effect {
+                Effect::Focus { .. } => true,
+                Effect::ReadFocus { application, .. } => self.deferred_focus.iter().any(
+                    |held| matches!(held, Effect::Focus { window, .. } if window.application() == *application),
+                ),
+                _ => false,
             };
-            match self.runner.submit(effect.clone()) {
-                Ok(()) => {}
-                Err(error) => {
-                    if let (Effect::Focus { .. }, Some(visibility)) = (&effect, &self.visibility) {
-                        visibility.finish_focus();
-                    }
-                    if let Some((frames, window, plan)) = frame {
-                        frames.note_not_queued(window, plan);
-                    }
-                    if error == RunnerError::Full {
-                        // Reservation failure is a visible failure, never success.
-                        let _ = self.ingress.submit(Input::Completion {
-                            stamp,
-                            result: CompletionResult::Rejected(effect),
-                        });
-                    } else {
-                        let _ = self.ingress.submit(Input::Fault(HealthFault::Disconnected));
-                    }
-                }
+            if held {
+                self.deferred_focus.push(effect);
+            } else {
+                self.dispatch_one(effect);
+            }
+        }
+    }
+
+    fn dispatch_all(&self, effects: Vec<Effect>) {
+        for effect in effects {
+            self.dispatch_one(effect);
+        }
+    }
+
+    fn dispatch_one(&self, effect: Effect) {
+        if let Effect::CancelFrame { window } = effect {
+            if let Some(frames) = &self.frames {
+                frames.cancel(window);
+            }
+            return;
+        }
+        let Some(stamp) = effect_stamp(&effect) else { return };
+        if let (Effect::Focus { .. }, Some(visibility)) = (&effect, &self.visibility) {
+            visibility.note_focus_dispatched();
+        }
+        let frame = match (&effect, &self.frames) {
+            (Effect::WriteFrame { window, plan_sequence, .. }, Some(frames)) => {
+                frames.note_dispatched(*window, *plan_sequence);
+                Some((Arc::clone(frames), *window, *plan_sequence))
+            }
+            _ => None,
+        };
+        if let Err(error) = self.runner.submit(effect.clone()) {
+            if let (Effect::Focus { .. }, Some(visibility)) = (&effect, &self.visibility) {
+                visibility.finish_focus();
+            }
+            if let Some((frames, window, plan)) = frame {
+                frames.note_not_queued(window, plan);
+            }
+            if error == RunnerError::Full {
+                // Reservation failure is a visible failure, never success.
+                let _ = self.ingress.submit(Input::Completion {
+                    stamp,
+                    result: CompletionResult::Rejected(effect),
+                });
+            } else {
+                let _ = self.ingress.submit(Input::Fault(HealthFault::Disconnected));
             }
         }
     }

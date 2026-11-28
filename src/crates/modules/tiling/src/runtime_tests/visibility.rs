@@ -4,14 +4,12 @@
 
 use stache_macos::applications::{ActivationOutcome, LifecycleKind};
 use stache_macos::windows::{IssuedKind, NativeStatus};
-use stache_macos::{FakeAppKey, VisibilityOperation};
+use stache_macos::{FakeAppKey, FakeSend, VisibilityOperation};
 
 use super::*;
 use crate::intent::{FocusTarget, Intent};
 use crate::state::AppInfo;
-use crate::visibility::{
-    ApplicationActionsSource, FocusStep, Ownership, UnhideEvidence, VisibilityControl,
-};
+use crate::visibility::{ApplicationActionsSource, FocusStep, Ownership, VisibilityControl};
 use crate::visibility_tests::{FixtureSource, Native};
 
 struct V {
@@ -29,11 +27,15 @@ fn config() -> Arc<crate::config::TilingConfig> {
     )
 }
 
-fn v() -> V {
+fn v() -> V { v_with(&["com.a", "com.b", "com.apple.finder"]) }
+
+/// The rig over `bundles`, whose last one is Finder.
+fn v_with(bundles: &[&'static str]) -> V {
     let native = Arc::new(Native::new(Duration::from_millis(500)));
     // A windowless Finder hosts the desktop, so an empty workspace is
     // reachable (not inactive).
-    let source = FixtureSource::new(&native, &["com.a", "com.b", "com.apple.finder"]);
+    let finder = bundles.len() - 1;
+    let source = FixtureSource::new(&native, bundles);
     let actions = source.open(&CancellationToken::new()).expect("open");
     let (ids, keys) = (source.ids(), source.keys());
     let mut rig = Rig::new("", Vec::new(), 64, 64);
@@ -43,7 +45,7 @@ fn v() -> V {
         .map(|(n, id)| AppInfo {
             application: *id,
             pid: 100 + i32::try_from(n).unwrap_or_default(),
-            bundle_id: if n == 2 {
+            bundle_id: if n == finder {
                 "com.apple.finder".to_owned()
             } else {
                 format!("com.fixture.{n}")
@@ -129,6 +131,167 @@ impl V {
     }
 
     fn owned(&self, n: usize) -> Option<Ownership> { self.vis.ownership(self.ids[n]) }
+
+    /// The system reports application `n` frontmost.
+    fn activated(&mut self, n: usize) {
+        self.rig.ingress.submit(Input::Activated(self.ids[n])).expect("activated");
+        self.rig.pump();
+    }
+
+    /// The hides, unhides and activations sent since `mark`, in send order.
+    fn sends_since(&self, mark: usize) -> Vec<FakeSend> {
+        self.native.backend.sends()[mark..].to_vec()
+    }
+}
+
+fn hide(key: FakeAppKey) -> FakeSend { FakeSend::Visibility(key, VisibilityOperation::Hide) }
+
+fn unhide(key: FakeAppKey) -> FakeSend { FakeSend::Visibility(key, VisibilityOperation::Unhide) }
+
+/// A switch whose old workspace holds an application that is not frontmost
+/// hides it before anything of the new workspace is shown.
+#[test]
+fn a_switch_hides_the_old_workspace_before_any_unhide() {
+    let mut v = v();
+    let _a1 = v.window(0, 1);
+    v.authorize();
+    v.intent(Intent::FocusWorkspace("b".into()));
+    v.lifecycle(0, LifecycleKind::Hidden);
+    let _b1 = v.window(1, 1);
+    // Finder is frontmost, so B is not.
+    v.activated(2);
+    let mark = v.native.backend.sends().len();
+    v.intent(Intent::FocusWorkspace("a".into()));
+    let sends = v.sends_since(mark);
+    let hide_b = sends.iter().position(|s| *s == hide(v.keys[1])).expect("B hidden");
+    let unhide_a = sends.iter().position(|s| *s == unhide(v.keys[0])).expect("A shown");
+    assert!(hide_b < unhide_a, "{sends:?}");
+    assert_eq!(sends[0], hide(v.keys[1]), "the hide goes first: {sends:?}");
+}
+
+/// A switch away from the frontmost application: the target is shown and
+/// activated first, then the old frontmost application is hidden (so macOS
+/// never picks another application to activate), then the other unhides.
+#[test]
+fn a_switch_hides_the_old_frontmost_app_after_the_activation_then_the_other_unhides() {
+    let mut v = v_with(&["com.a", "com.b", "com.c", "com.apple.finder"]);
+    let _a1 = v.window(0, 1);
+    let _c1 = v.window(2, 1);
+    v.authorize();
+    v.intent(Intent::FocusWorkspace("b".into()));
+    v.lifecycle(0, LifecycleKind::Hidden);
+    v.lifecycle(2, LifecycleKind::Hidden);
+    let _b1 = v.window(1, 1);
+    v.activated(1);
+    let mark = v.native.backend.sends().len();
+    v.intent(Intent::FocusWorkspace("a".into()));
+    let sends = v.sends_since(mark);
+    let FakeSend::Activate(target) = sends[1] else {
+        panic!("the activation goes second: {sends:?}");
+    };
+    let other = if target == v.keys[0] {
+        v.keys[2]
+    } else {
+        v.keys[0]
+    };
+    assert_eq!(sends, vec![
+        unhide(target),
+        FakeSend::Activate(target),
+        hide(v.keys[1]),
+        unhide(other),
+    ]);
+}
+
+/// macOS refuses to hide the last visible regular application. Here a
+/// windowless application is frontmost and Finder and A read hidden, so B and C
+/// (the old workspace) are all that shows anything: B's hide still goes first,
+/// and C's hide waits until A is shown.
+#[test]
+fn a_switch_hides_the_last_visible_app_only_after_the_new_workspace_is_shown() {
+    let mut v = v_with(&["com.a", "com.b", "com.c", "com.x", "com.apple.finder"]);
+    let _a1 = v.window(0, 1);
+    v.authorize();
+    v.intent(Intent::FocusWorkspace("b".into()));
+    v.lifecycle(0, LifecycleKind::Hidden);
+    let _b1 = v.window(1, 1);
+    let _c1 = v.window(2, 1);
+    // Someone else hid Finder; the windowless X is frontmost.
+    let finder = AppInfo {
+        application: v.ids[4],
+        pid: 104,
+        bundle_id: "com.apple.finder".to_owned(),
+        name: "Fixture 4".to_owned(),
+    };
+    v.rig
+        .ingress
+        .submit(Input::Lifecycle {
+            kind: LifecycleKind::Hidden,
+            info: finder,
+        })
+        .expect("lifecycle");
+    v.rig.pump();
+    v.activated(3);
+    let mark = v.native.backend.sends().len();
+    v.intent(Intent::FocusWorkspace("a".into()));
+    let sends = v.sends_since(mark);
+    let at = |send: FakeSend| sends.iter().position(|s| *s == send);
+    let hide_b = at(hide(v.keys[1])).expect("B hidden");
+    let hide_c = at(hide(v.keys[2])).expect("C hidden");
+    let unhide_a = at(unhide(v.keys[0])).expect("A shown");
+    assert_eq!(hide_b, 0, "a hide that is not the last goes first: {sends:?}");
+    assert!(
+        unhide_a < hide_c,
+        "the last visible app goes after a show: {sends:?}"
+    );
+    for send in [hide(v.keys[1]), hide(v.keys[2]), unhide(v.keys[0])] {
+        let count = sends.iter().filter(|s| **s == send).count();
+        assert_eq!(count, 1, "one request per application: {sends:?}");
+    }
+}
+
+/// A refused public hide's `AXHidden` fallback runs after the shows of its
+/// switch: the unhide and the activation are already sent while it is held.
+#[test]
+fn a_refused_hides_fallback_does_not_delay_the_unhides() {
+    let mut v = v();
+    let _a1 = v.window(0, 1);
+    v.authorize();
+    v.intent(Intent::FocusWorkspace("b".into()));
+    v.lifecycle(0, LifecycleKind::Hidden);
+    let _b1 = v.window(1, 1);
+    v.activated(2);
+    let mark = v.native.backend.sends().len();
+    v.native.backend.refuse_visibility();
+    // Every public request is refused: A's unhide and then B's hide take the
+    // `AXHidden` fallback, and both land.
+    for hidden in [false, true] {
+        v.rig.backend.script_hidden(stache_macos::windows::HiddenOutcome::Written {
+            kind: IssuedKind::Applied,
+            status: Ok(()),
+            observed: stache_macos::ax::AxReading::Value(hidden),
+        });
+    }
+    let held = v.rig.backend.hold_hidden_of(v.ids[1]);
+    let watcher = std::thread::spawn({
+        let held = Arc::clone(&held);
+        let native = Arc::clone(&v.native);
+        move || {
+            let entered = held.wait_entered(1, Duration::from_secs(10));
+            let sent = native.backend.sends();
+            held.release();
+            (entered, sent)
+        }
+    });
+    v.intent(Intent::FocusWorkspace("a".into()));
+    let (entered, sent) = watcher.join().expect("watcher");
+    v.native.backend.allow_visibility();
+    assert!(entered, "B's fallback ran");
+    let sent = &sent[mark..];
+    assert_eq!(sent[0], hide(v.keys[1]), "{sent:?}");
+    assert!(
+        sent.contains(&unhide(v.keys[0])) && sent.contains(&FakeSend::Activate(v.keys[0])),
+        "the shows went out before the fallback: {sent:?}"
+    );
 }
 
 #[test]
@@ -153,10 +316,11 @@ fn only_requirement_driven_hides_and_unhides_with_no_oscillation() {
 
     let _b1 = v.window(1, 1);
     v.intent(Intent::FocusWorkspace("a".into()));
+    // The old workspace's application is hidden before the new one is shown.
     assert_eq!(v.requests(), vec![
         (v.keys[0], VisibilityOperation::Hide),
-        (v.keys[0], VisibilityOperation::Unhide),
         (v.keys[1], VisibilityOperation::Hide),
+        (v.keys[0], VisibilityOperation::Unhide),
     ]);
     // Nothing happens again without a requirement change.
     v.rig.pump();
@@ -254,22 +418,22 @@ fn focus_unhides_an_owned_application_first_then_activates_then_raises() {
     v.intent(Intent::FocusWindow(FocusTarget::Window(a1)));
     let report = v.vis.focus_reports().pop().expect("a focus ran");
     assert_eq!(report.window, a1);
-    assert!(
-        matches!(report.steps[0], FocusStep::Unhide(UnhideEvidence::Sent)),
+    // The turn's planned unhide goes right before the focus, which then only
+    // activates and raises: one unhide, never repeated.
+    assert_eq!(
+        report.steps[0],
+        FocusStep::Activate(ActivationOutcome::Requested),
         "{report:?}"
     );
+    assert!(matches!(report.steps[1], FocusStep::Raise(_)));
     assert_eq!(
-        report.steps[1],
-        FocusStep::Activate(ActivationOutcome::Requested)
-    );
-    assert!(matches!(report.steps[2], FocusStep::Raise(_)));
-    assert_eq!(
-        v.requests(),
+        v.native.backend.sends(),
         vec![
-            (v.keys[0], VisibilityOperation::Hide),
-            (v.keys[0], VisibilityOperation::Unhide),
+            FakeSend::Visibility(v.keys[0], VisibilityOperation::Hide),
+            FakeSend::Visibility(v.keys[0], VisibilityOperation::Unhide),
+            FakeSend::Activate(v.keys[0]),
         ],
-        "one unhide only; the requirement does not repeat it"
+        "unhide, then activate; one unhide only"
     );
     assert_eq!(v.native.backend.exact_activation_requests(), vec![v.keys[0]]);
     assert!(

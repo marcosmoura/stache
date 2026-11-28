@@ -428,6 +428,16 @@ pub enum Effect {
         stamp: Stamp,
         /// The exact application instances, in planned order.
         applications: Vec<ApplicationId>,
+        /// Keep the `AXHidden` fallback of a refused public hide for the
+        /// batch's [`Effect::HideFallback`] instead of running it here, so the
+        /// shows queued after this effect are not held up by it.
+        defer_fallback: bool,
+    },
+    /// Runs the `AXHidden` fallbacks a deferring [`Effect::HideApps`] kept.
+    /// Queued by the actor shell after the shows of the same turn.
+    HideFallback {
+        /// Registry.
+        stamp: Stamp,
     },
     /// Unhide this exact application instance the runtime hid.
     UnhideApp {

@@ -37,7 +37,7 @@ pub use accessibility::{AccessibilityPermission, is_trusted, request_trust};
 pub use activation::ActivationObserver;
 #[cfg(any(test, feature = "testing"))]
 pub use applications::testing::{
-    FakeAppKey, FakeApplicationBackend, FakeBarrier, FakeLaunch, ManualExecutor,
+    FakeAppKey, FakeApplicationBackend, FakeBarrier, FakeLaunch, FakeSend, ManualExecutor,
 };
 pub use applications::{
     ACKNOWLEDGEMENT_BUDGET, AcceptedActionToken, ActivationSink, ApplicationBackend,

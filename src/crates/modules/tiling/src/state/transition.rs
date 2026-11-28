@@ -1770,6 +1770,7 @@ fn rejected(state: &mut TilingState, effect: &Effect) {
         Effect::Untrack { .. }
         | Effect::CancelFrame { .. }
         | Effect::HideApps { .. }
+        | Effect::HideFallback { .. }
         | Effect::UnhideApp { .. }
         | Effect::ActivateApp { .. }
         | Effect::Focus { .. }

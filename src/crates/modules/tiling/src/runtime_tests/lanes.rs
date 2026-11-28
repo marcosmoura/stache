@@ -192,6 +192,7 @@ fn a_switch_completes_while_every_read_of_another_application_is_held() {
             Planned::Hide(application) => Effect::HideApps {
                 stamp,
                 applications: vec![application],
+                defer_fallback: false,
             },
             Planned::Unhide(application) => Effect::UnhideApp { stamp, application },
             Planned::Activate(application) => Effect::ActivateApp { stamp, application },
@@ -426,6 +427,7 @@ impl Bench {
         self.submit(Effect::HideApps {
             stamp: self.stamp,
             applications: vec![a],
+            defer_fallback: false,
         });
         assert!(held.wait_entered(1, Duration::from_secs(10)), "the hide is held");
         held
@@ -702,7 +704,8 @@ fn a_full_read_queue_refuses_reads_but_never_a_frame_write_or_a_hide() {
     assert_eq!(
         bench.runner.submit(Effect::HideApps {
             stamp,
-            applications: vec![hidden]
+            applications: vec![hidden],
+            defer_fallback: false,
         }),
         Ok(())
     );

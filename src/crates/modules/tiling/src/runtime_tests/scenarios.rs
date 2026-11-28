@@ -10,7 +10,7 @@ use serde_json::json;
 use stache_macos::applications::LifecycleKind;
 use stache_macos::ax::{AxPoint, AxReading, AxSize, FrameRead};
 use stache_macos::windows::SnapshotOrigin;
-use stache_macos::{FakeAppKey, VisibilityOperation};
+use stache_macos::{FakeAppKey, FakeSend, VisibilityOperation};
 
 use super::*;
 use crate::actor::{EffectRunner, RunnerError};
@@ -1650,6 +1650,34 @@ fn hiding_the_frontmost_app_does_not_ping_pong_the_workspace() {
         );
         assert!(desk.shown[GHOSTTY] && !desk.shown[SPOTIFY], "{delivery:?}");
     }
+}
+
+/// Cmd-Tab from `WhatsApp` back to Ghostty: macOS shows and activates Ghostty
+/// itself, then Stache hides `WhatsApp` before it shows Device Hub, the other
+/// application of Ghostty's workspace.
+#[test]
+fn cmd_tab_back_hides_the_old_workspace_before_showing_the_rest_of_the_new_one() {
+    let mut desk = Desktop::boot_with(Delivery::Immediate, GHOSTTY, true, false);
+    desk.cmd_tab(WHATSAPP);
+    assert_ne!(desk.visible_workspace(), "terminal");
+    assert!(!desk.shown[GHOSTTY] && !desk.shown[DEVICE_HUB]);
+    let mark = desk.native.backend.sends().len();
+    desk.cmd_tab(GHOSTTY);
+    assert_eq!(desk.visible_workspace(), "terminal");
+    let sends = desk.native.backend.sends()[mark..].to_vec();
+    let at = |send: FakeSend| sends.iter().position(|s| *s == send);
+    let hide_whatsapp = at(FakeSend::Visibility(
+        desk.keys[WHATSAPP],
+        VisibilityOperation::Hide,
+    ))
+    .expect("WhatsApp hidden");
+    let unhide_hub = at(FakeSend::Visibility(
+        desk.keys[DEVICE_HUB],
+        VisibilityOperation::Unhide,
+    ))
+    .expect("Device Hub shown");
+    assert!(hide_whatsapp < unhide_hub, "{sends:?}");
+    assert!(desk.shown[GHOSTTY] && desk.shown[DEVICE_HUB] && !desk.shown[WHATSAPP]);
 }
 
 #[test]

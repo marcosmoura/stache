@@ -776,7 +776,9 @@ impl Ledger {
     }
 
     /// Marks an unhide in flight when `application` is an owned hidden one that
-    /// no operation is already working on. `true` when the caller may unhide.
+    /// no operation is already working on, and whose unhide was not already
+    /// sent (the turn's planned unhide runs right before its focus). `true`
+    /// when the caller may unhide.
     pub fn begin_unhide(&mut self, application: ApplicationId) -> bool {
         let Some(entry) = self.entries.get_mut(&application) else {
             return false;
@@ -785,7 +787,7 @@ impl Ledger {
             entry.ownership,
             Ownership::Confirmed | Ownership::PendingIssued | Ownership::PendingPossible
         );
-        if !owned || entry.hide_inflight || entry.unhide_inflight {
+        if !owned || entry.hide_inflight || entry.unhide_inflight || entry.unhide_sent {
             return false;
         }
         entry.unhide_inflight = true;
@@ -1068,6 +1070,9 @@ struct Book {
     armed: BTreeMap<u64, Armed>,
     next_armed: u64,
     focus: VecDeque<FocusReport>,
+    /// Refused public hides whose `AXHidden` fallback runs later in the turn's
+    /// batch, after its shows (see [`VisibilityControl::execute_public_hides`]).
+    deferred_fallbacks: Vec<ApplicationId>,
 }
 
 impl Book {
@@ -1532,6 +1537,66 @@ impl VisibilityControl {
             sent[index] = self.finish_hide(application, evidence);
         }
         sent
+    }
+
+    /// Sends the public hide of every application back to back and returns,
+    /// per application in order, whether a hide may have reached it, or `None`
+    /// when it was refused: its `AXHidden` fallback (with its readback) is
+    /// kept for [`Self::execute_deferred_fallbacks`], so the shows of the same
+    /// turn are not held up by it.
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "the planned hides' results are also reported"
+    )]
+    pub fn execute_public_hides(
+        &self,
+        exec: &Exec<'_>,
+        applications: &[ApplicationId],
+    ) -> Vec<Option<bool>> {
+        applications
+            .iter()
+            .map(|&application| {
+                let evidence = self.hide_public(exec, application);
+                if evidence.is_none() {
+                    self.book().deferred_fallbacks.push(application);
+                }
+                evidence.map(|evidence| self.finish_hide(application, evidence))
+            })
+            .collect()
+    }
+
+    /// Runs the `AXHidden` fallbacks kept by [`Self::execute_public_hides`],
+    /// oldest first. Returns each application with whether a hide may have
+    /// reached it.
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "the planned hides' results are also reported"
+    )]
+    pub fn execute_deferred_fallbacks(&self, exec: &Exec<'_>) -> Vec<(ApplicationId, bool)> {
+        let deferred = std::mem::take(&mut self.book().deferred_fallbacks);
+        deferred
+            .into_iter()
+            .map(|application| {
+                let evidence = self.hide_fallback(exec, application);
+                (application, self.finish_hide(application, evidence))
+            })
+            .collect()
+    }
+
+    /// The kept fallbacks will never run (the effects thread was cancelled or
+    /// stopped): each refused hide is reported not sent. Returns them.
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "the planned hides' results are also reported"
+    )]
+    pub fn abandon_deferred_fallbacks(&self) -> Vec<ApplicationId> {
+        let deferred = std::mem::take(&mut self.book().deferred_fallbacks);
+        for &application in &deferred {
+            let evidence =
+                HideEvidence::NotSent("hide refused; AXHidden fallback not run".to_owned());
+            self.finish_hide(application, evidence);
+        }
+        deferred
     }
 
     fn finish_hide(&self, application: ApplicationId, evidence: HideEvidence) -> bool {
