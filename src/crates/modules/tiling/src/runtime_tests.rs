@@ -233,6 +233,58 @@ fn a_launch_whose_first_tracks_fail_transiently_is_tracked_on_the_backoff() {
     assert_eq!(tracks_of(&rig, launched), 3);
 }
 
+fn snapshots_of(rig: &Rig, window: WindowInstance) -> usize {
+    rig.calls()
+        .iter()
+        .filter(|call| **call == FakeBackendCall::Snapshot(window))
+        .count()
+}
+
+/// A window adopted while macOS churns its accessibility elements (a display
+/// change) comes without a `CGWindowID` or a frame. It is read again on the
+/// bounded backoff until it is complete, then never again.
+#[test]
+fn a_window_adopted_without_an_id_or_frame_is_reread_on_the_backoff_until_complete() {
+    let mut rig = Rig::new("", vec![info(1, "com.a", "A")], 64, 64);
+    rig.start();
+    let window = rig.token(1, 1);
+    let mut incomplete = snapshot(window, "w", 9);
+    incomplete.cg_window_id = None;
+    incomplete.frame.position = stache_macos::ax::AxReading::classify(Err(AxError::CannotComplete));
+    rig.push(WindowEventKind::Snapshot {
+        snapshot: incomplete.clone(),
+        origin: SnapshotOrigin::Enumeration,
+    });
+    rig.complete(app(1));
+    rig.pump();
+    // The re-read still answers incomplete twice, then complete.
+    rig.backend
+        .script_snapshot(window, SnapshotOutcome::Snapshot(Box::new(incomplete)));
+    assert_eq!(snapshots_of(&rig, window), 0);
+    let due = rig.engine.turn().next_deadline.expect("a wake for the re-read");
+    let now = crate::actor::Clock::now(&*rig.clock);
+    assert!(due > now && due <= now + Duration::from_millis(250), "{due:?}");
+    elapse(&mut rig, Duration::from_millis(249));
+    assert_eq!(snapshots_of(&rig, window), 0, "nothing early");
+    elapse(&mut rig, Duration::from_millis(1));
+    assert_eq!(snapshots_of(&rig, window), 1, "first re-read at 250 ms");
+    elapse(&mut rig, Duration::from_millis(500));
+    assert_eq!(snapshots_of(&rig, window), 2, "second re-read 500 ms later");
+    rig.backend.script_snapshot(
+        window,
+        SnapshotOutcome::Snapshot(Box::new(snapshot(window, "w", 9))),
+    );
+    elapse(&mut rig, Duration::from_secs(1));
+    assert_eq!(snapshots_of(&rig, window), 3, "third re-read 1 s later");
+    let snap = rig.snap();
+    let held = snap.windows.iter().find(|w| w.token == window).expect("tracked");
+    assert_eq!(held.cg_window_id, Some(9));
+    assert!(held.observed.frame.is_some());
+    // Complete: nothing more is scheduled.
+    elapse(&mut rig, Duration::from_secs(10));
+    assert_eq!(snapshots_of(&rig, window), 3);
+}
+
 #[test]
 fn a_permanently_failing_launch_stops_retrying_after_the_bound() {
     let mut rig = Rig::new("", vec![info(1, "com.a", "A")], 64, 64);

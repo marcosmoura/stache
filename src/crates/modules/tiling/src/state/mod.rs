@@ -304,6 +304,9 @@ pub enum Input {
     /// The actor's backoff for a transient track failure came due: the
     /// application is tracked again (no activation needed).
     RetryTrack(ApplicationId),
+    /// The actor's backoff for a window known without a `CGWindowID` or a
+    /// frame came due: read it again while it is still incomplete.
+    RereadIncomplete(WindowInstance),
     /// Test hook: panics inside the transition (unwind builds).
     #[cfg(test)]
     PanicForTest,
@@ -1180,6 +1183,18 @@ impl TilingState {
     /// Whether a destroyed token was seen (kept for diagnostics and tests).
     #[must_use]
     pub fn is_tombstoned(&self, token: WindowInstance) -> bool { self.tombstones.contains(&token) }
+
+    /// Tracked, listed windows known without a `CGWindowID` or without a
+    /// frame: a read during accessibility churn left them incomplete.
+    pub fn incomplete_windows(&self) -> impl Iterator<Item = WindowInstance> + '_ {
+        self.windows
+            .values()
+            .filter(|window| {
+                !window.suspended
+                    && (window.cg_window_id.is_none() || window.observed.frame.is_none())
+            })
+            .map(|window| window.token)
+    }
 
     /// Whether `layout` is the one already applied, so it changes nothing.
     /// macOS repeats its screen-parameter notification many times a second

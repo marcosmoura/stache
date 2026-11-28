@@ -1392,10 +1392,15 @@ fn a_reused_cg_window_id_never_revives_a_destroyed_token() {
     let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 1);
     let cg = 100;
     assert_eq!(h.core_resolve(cg), Some(tokens[0]));
-    // Destroy, then a new window reuses the same CGWindowID.
+    // Destroy (no element lists that id any more), then a new window reuses
+    // the same CGWindowID. A destroy whose id is still listed under another
+    // element is a rebind instead (see `rebind_*` tests).
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![]));
+    h.obs.inject(500, AxNotification::ElementDestroyed, nodes[0]);
+    h.turn();
+    assert_eq!(destroyed(&h.events()), 1);
     let reused = window_node(&h.ax, cg);
     h.ax.edit(app_el, |n| n.windows = Ok(vec![reused]));
-    h.obs.inject(500, AxNotification::ElementDestroyed, nodes[0]);
     h.obs.inject(500, AxNotification::WindowCreated, reused);
     h.turn();
     let fresh = snapshots(&h.events())[0].window;
@@ -2680,6 +2685,7 @@ fn an_axhidden_request_after_the_epoch_ends_is_stale() {
 
 mod frames;
 mod lease;
+mod rebind;
 mod shards;
 mod suspended;
 mod tab_bars;

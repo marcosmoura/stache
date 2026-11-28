@@ -97,6 +97,12 @@ fn apply(state: &mut TilingState, input: Input, fx: &mut Vec<Effect>) {
         Input::Drag(signal) => drag::signal(state, signal, fx),
         Input::SettleExpired(application) => settle_expired(state, application),
         Input::RetryTrack(application) => retry_transient(state, application),
+        Input::RereadIncomplete(token) => {
+            let Some(stamp) = state.stamp else { return };
+            if state.incomplete_windows().any(|held| held == token) {
+                fx.push(Effect::Snapshot { stamp, window: token });
+            }
+        }
         Input::GeometryBatch(tokens) => {
             let Some(stamp) = state.stamp else { return };
             for token in tokens {
@@ -811,7 +817,11 @@ fn ingest(
     if let Some(window) = state.windows.get_mut(&token) {
         let keep_title = matches!(snapshot.title, AxReading::Value(_));
         let title = std::mem::take(&mut window.observed.title);
+        // A read that could not get the frame (accessibility churn) keeps the
+        // last known one; the incomplete-window re-read is for windows with none.
+        let frame = observed.frame.or(window.observed.frame);
         window.observed = observed;
+        window.observed.frame = frame;
         if !keep_title {
             window.observed.title = title;
         }

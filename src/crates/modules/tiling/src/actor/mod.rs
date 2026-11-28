@@ -67,6 +67,16 @@ pub const TRACK_RETRY_BACKOFF: [Duration; 5] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
 ];
+/// The waits before each re-read of a tracked window known without a
+/// `CGWindowID` or without a frame (adopted while macOS was still churning its
+/// accessibility elements, for example during a display change). After the
+/// last one the window is left to later events and listings.
+pub const INCOMPLETE_REREAD_BACKOFF: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
 /// The actor thread name.
 pub const ACTOR_THREAD_NAME: &str = "stache-tiling-actor";
 
@@ -673,7 +683,17 @@ pub struct Engine {
     settle: BTreeMap<ApplicationId, SettleEntry>,
     /// Backoff of transient track failures.
     track_retry: BTreeMap<ApplicationId, TrackRetry>,
+    /// Backoff of re-reads of incomplete windows.
+    incomplete: BTreeMap<WindowInstance, IncompleteRetry>,
     diag: Diag,
+}
+
+/// One incomplete window's time-based re-read.
+#[derive(Clone, Copy, Debug, Default)]
+struct IncompleteRetry {
+    due: Option<Instant>,
+    /// Re-reads issued so far.
+    attempts: u8,
 }
 
 /// One application's time-based track retry.
@@ -766,6 +786,7 @@ impl Engine {
             released_hidden: BTreeSet::new(),
             settle: BTreeMap::new(),
             track_retry: BTreeMap::new(),
+            incomplete: BTreeMap::new(),
             diag: Diag::default(),
         }
     }
@@ -902,6 +923,7 @@ impl Engine {
         let gesture_due = self.watch_gesture(now);
         let settle_due = self.fire_settles(now);
         let retry_due = self.fire_track_retries(now);
+        let incomplete_due = self.fire_incomplete_rereads(now);
         let borders_due = self.tick_borders(now);
         let geometry = self.ingress.with(|pipeline| pipeline.geometry().next_deadline());
         Turn {
@@ -912,6 +934,7 @@ impl Engine {
                 visibility_due,
                 settle_due,
                 retry_due,
+                incomplete_due,
                 borders_due,
             ]
             .into_iter()
@@ -1017,6 +1040,48 @@ impl Engine {
                 entry.attempts += 1;
                 entry.submitted = true;
                 let _ = self.ingress.submit(Input::RetryTrack(*application));
+            } else {
+                next = Some(next.map_or(due, |other| other.min(due)));
+            }
+        }
+        next
+    }
+
+    /// Re-reads tracked windows known without a `CGWindowID` or a frame on the
+    /// [`INCOMPLETE_REREAD_BACKOFF`] schedule, and returns when the next re-read
+    /// is due. A window that becomes complete or leaves is forgotten.
+    fn fire_incomplete_rereads(&mut self, now: Instant) -> Option<Instant> {
+        let Some(state) = self.state.as_ref() else {
+            self.incomplete.clear();
+            return None;
+        };
+        let incomplete: BTreeSet<WindowInstance> = state.incomplete_windows().collect();
+        self.incomplete.retain(|token, _| incomplete.contains(token));
+        let mut next: Option<Instant> = None;
+        for token in incomplete {
+            let entry = self.incomplete.entry(token).or_default();
+            let due = if let Some(due) = entry.due {
+                due
+            } else {
+                let Some(delay) =
+                    INCOMPLETE_REREAD_BACKOFF.get(usize::from(entry.attempts)).copied()
+                else {
+                    continue;
+                };
+                *entry.due.insert(now + delay)
+            };
+            if due <= now {
+                entry.due = None;
+                entry.attempts = entry.attempts.saturating_add(1);
+                let _ = self.ingress.submit(Input::RereadIncomplete(token));
+                // Arm the next wait at once so the turn wakes for it.
+                if let Some(delay) =
+                    INCOMPLETE_REREAD_BACKOFF.get(usize::from(entry.attempts)).copied()
+                {
+                    let due = now + delay;
+                    entry.due = Some(due);
+                    next = Some(next.map_or(due, |other| other.min(due)));
+                }
             } else {
                 next = Some(next.map_or(due, |other| other.min(due)));
             }

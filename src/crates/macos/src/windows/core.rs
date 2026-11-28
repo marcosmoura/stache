@@ -1256,8 +1256,12 @@ impl<S: WindowSystem> Core<S> {
                         origin: SnapshotOrigin::Enumeration,
                     });
                 }
-                Adopted::Transient => en.transient += 1,
-                Adopted::Gone | Adopted::Capped | Adopted::NotObservable => {}
+                // A listed window that cannot be observed or answers as gone is
+                // in transition (macOS churns elements while it reconfigures
+                // displays): the listing is unsettled, so the consumer lists
+                // again after a delay instead of losing the window.
+                Adopted::Transient | Adopted::NotObservable | Adopted::Gone => en.transient += 1,
+                Adopted::Capped => {}
             }
         }
     }
@@ -1289,7 +1293,7 @@ impl<S: WindowSystem> Core<S> {
         let listed = ax
             .set_messaging_timeout(&app.element, ELEMENT_TIMEOUT)
             .and_then(|()| ax.windows(&app.element, 0, MAX_WINDOWS_PER_APPLICATION));
-        let list = match listed {
+        let mut list = match listed {
             Ok(list) => list,
             Err(AxError::InvalidElement) => {
                 return Err(Invalid::Stale(StaleReason::ApplicationGone));
@@ -1313,6 +1317,13 @@ impl<S: WindowSystem> Core<S> {
         if let Liveness::Unknown(error) = liveness {
             rt.note_error(error);
             return Err(Invalid::Unverified(error));
+        }
+        // A dead element whose window is listed under a new element (same
+        // `CGWindowID`) is rebound: the token stays valid.
+        if liveness == Liveness::Dead && rebind_from(system, app, index, &mut list) {
+            app.windows[index].suspended = None;
+            rt.note_success();
+            return Ok(index);
         }
         let kinds = depart::<S>(window.adapter(), window.epoch(), app, index, liveness);
         let suspended = app.windows.iter().any(|held| held.serial == window.serial());
@@ -1904,27 +1915,33 @@ fn adopt<S: WindowSystem>(
             Adopted::NotObservable
         };
     }
-    let mut key: Option<ElementKey> = None;
-    let mut observed = true;
-    for notification in WINDOW_NOTIFICATIONS {
-        match app.observer.add_notification(&element, notification) {
-            Ok(added) => {
-                key = Some(added);
-                if !app.regs.contains(&(added, notification)) {
-                    app.regs.push((added, notification));
-                }
-            }
-            Err(AxError::InvalidElement) => {
-                if let Some(held) = key {
-                    app.observer.forget_destroyed(held);
-                    app.regs.retain(|(registered, _)| *registered != held);
-                }
-                return Adopted::Gone;
-            }
-            Err(_) => observed = false,
-        }
+    // The same window (same `CGWindowID`) under a new element: macOS hands
+    // out new elements during a display reconfiguration. Rebind the held
+    // window instead of minting a second token for it.
+    // Only a held element proven dead is replaced: two live elements that claim
+    // one id stay two windows (and resolve as ambiguous).
+    if let Ok(cg) = ax.window_id(&element)
+        && let Some(index) = app.windows.iter().position(|held| {
+            held.cg == Some(cg) && element_alive::<S>(system, held) == Liveness::Dead
+        })
+    {
+        return if rebind::<S>(app, index, element) {
+            let returned = app.windows[index].suspended.take().is_some();
+            Adopted::Existing { index, returned }
+        } else {
+            Adopted::Gone
+        };
     }
-    let Some(key) = key else { return Adopted::NotObservable };
+    let (key, observed) = match register::<S>(app, &element) {
+        Ok(registered) => registered,
+        Err(gone) => {
+            return if gone {
+                Adopted::Gone
+            } else {
+                Adopted::NotObservable
+            };
+        }
+    };
     // Serials are unique across shards; a refusal below gives this one back
     // when it is still the newest, so a lone shard stays gapless.
     let serial = next_serial.fetch_add(1, Ordering::SeqCst);
@@ -1959,6 +1976,88 @@ fn adopt<S: WindowSystem>(
         suspended: None,
     });
     Adopted::New(Box::new(snapshot))
+}
+
+/// Registers the per-window notifications on `element`. Returns its key and
+/// whether every registration succeeded; `Err(true)` when the element is gone
+/// (nothing stays registered), `Err(false)` when nothing could be registered.
+fn register<S: WindowSystem>(
+    app: &mut AppState<S>,
+    element: &Element<S>,
+) -> Result<(ElementKey, bool), bool> {
+    let mut key: Option<ElementKey> = None;
+    let mut observed = true;
+    for notification in WINDOW_NOTIFICATIONS {
+        match app.observer.add_notification(element, notification) {
+            Ok(added) => {
+                key = Some(added);
+                if !app.regs.contains(&(added, notification)) {
+                    app.regs.push((added, notification));
+                }
+            }
+            Err(AxError::InvalidElement) => {
+                if let Some(held) = key {
+                    app.observer.forget_destroyed(held);
+                    app.regs.retain(|(registered, _)| *registered != held);
+                }
+                return Err(true);
+            }
+            Err(_) => observed = false,
+        }
+    }
+    key.map(|key| (key, observed)).ok_or(false)
+}
+
+/// The position in `list` of an element that is the same window as the held
+/// window at `index` (same `CGWindowID`) but a different element no tracked
+/// window holds. `None` when the held window has no known id.
+fn find_replacement<S: WindowSystem>(
+    system: &S,
+    app: &AppState<S>,
+    index: usize,
+    list: &[Element<S>],
+) -> Option<usize> {
+    let ax = system.ax();
+    let cg = app.windows[index].cg?;
+    list.iter().position(|candidate| {
+        !app.windows.iter().any(|held| ax.same_element(&held.element, candidate))
+            && ax.set_messaging_timeout(candidate, ELEMENT_TIMEOUT).is_ok()
+            && ax.window_id(candidate).ok() == Some(cg)
+    })
+}
+
+/// Rebinds the tracked window at `index` to `element`, the same window under a
+/// new AX element: the serial (token) stays, the per-window notifications move
+/// to the new element and the old registrations are released. Emits nothing.
+/// Returns `false` (the window unchanged) when the new element cannot be
+/// observed.
+fn rebind<S: WindowSystem>(app: &mut AppState<S>, index: usize, element: Element<S>) -> bool {
+    let Ok((key, observed)) = register::<S>(app, &element) else {
+        return false;
+    };
+    let held = &mut app.windows[index];
+    let old = std::mem::replace(&mut held.key, key);
+    held.element = element;
+    held.observed = observed;
+    if old != key {
+        unregister(app, old);
+    }
+    true
+}
+
+/// Tries to rebind the tracked window at `index` to its replacement in `list`,
+/// taking that element out of `list`. Returns whether it was rebound.
+fn rebind_from<S: WindowSystem>(
+    system: &S,
+    app: &mut AppState<S>,
+    index: usize,
+    list: &mut Vec<Element<S>>,
+) -> bool {
+    let Some(position) = find_replacement(system, app, index, list) else {
+        return false;
+    };
+    let element = list.swap_remove(position);
+    rebind::<S>(app, index, element)
 }
 
 /// Reads a fresh snapshot of an already tracked window (same token) and
@@ -2137,6 +2236,16 @@ fn retire_step<S: WindowSystem>(
         });
     } else {
         let liveness = element_alive::<S>(system, &app.windows[index]);
+        if liveness == Liveness::Dead && rebind_from(system, app, index, &mut retire.list) {
+            app.windows[index].suspended = None;
+            let snapshot = reread::<S>(system, adapter, epoch, app, index, reads);
+            en.adopted += 1;
+            rt.emit(WindowEventKind::Snapshot {
+                snapshot,
+                origin: SnapshotOrigin::Enumeration,
+            });
+            return false;
+        }
         for kind in depart::<S>(adapter, epoch, app, index, liveness) {
             rt.emit(kind);
         }
@@ -2245,7 +2354,7 @@ fn suspend_unlisted<S: WindowSystem>(
     adapter: AdapterId,
     epoch: RuntimeEpoch,
     app: &mut AppState<S>,
-    list: &[Element<S>],
+    list: &mut Vec<Element<S>>,
 ) -> Vec<WindowEventKind> {
     if list.len() >= MAX_WINDOWS_PER_APPLICATION {
         return Vec::new();
@@ -2265,8 +2374,15 @@ fn suspend_unlisted<S: WindowSystem>(
         let Some(index) = app.windows.iter().position(|held| held.serial == serial) else {
             continue;
         };
-        if element_alive::<S>(system, &app.windows[index]) == Liveness::Alive {
-            kinds.extend(depart::<S>(adapter, epoch, app, index, Liveness::Alive));
+        match element_alive::<S>(system, &app.windows[index]) {
+            Liveness::Alive => {
+                kinds.extend(depart::<S>(adapter, epoch, app, index, Liveness::Alive));
+            }
+            // The same window under a new element: rebind it silently.
+            Liveness::Dead => {
+                let _ = rebind_from(system, app, index, list);
+            }
+            Liveness::Unknown(_) => {}
         }
     }
     kinds
@@ -2372,6 +2488,20 @@ fn ax_event<S: WindowSystem>(
     match notification {
         AxNotification::ElementDestroyed => {
             if let Some(index) = known {
+                // macOS invalidates a window's element during a display
+                // reconfiguration and lists the same window (same
+                // `CGWindowID`) under a new one: rebind it, keep the token.
+                let ax = system.ax();
+                let listed = ax
+                    .set_messaging_timeout(&app.element, ELEMENT_TIMEOUT)
+                    .and_then(|()| ax.windows(&app.element, 0, MAX_WINDOWS_PER_APPLICATION));
+                if let Ok(mut list) = listed
+                    && rebind_from(system, app, index, &mut list)
+                {
+                    app.windows[index].suspended = None;
+                    app.release.push(key);
+                    return Vec::new();
+                }
                 let gone = app.windows.remove(index);
                 app.observer.forget_destroyed(gone.key);
                 app.regs.retain(|(registered, _)| *registered != gone.key);
@@ -2465,7 +2595,7 @@ fn ax_event<S: WindowSystem>(
             let listed = ax
                 .set_messaging_timeout(&app.element, ELEMENT_TIMEOUT)
                 .and_then(|()| ax.windows(&app.element, 0, MAX_WINDOWS_PER_APPLICATION));
-            let list = match listed {
+            let mut list = match listed {
                 Ok(list) if list.iter().any(|held| ax.same_element(held, &element)) => list,
                 Ok(_) => {
                     app.release.push(key);
@@ -2480,7 +2610,7 @@ fn ax_event<S: WindowSystem>(
             // Windows this listing no longer holds but whose elements live are
             // suspended first, so a consumer sees the departure of a tab group's
             // previous window before the window that replaces it.
-            let mut kinds = suspend_unlisted::<S>(system, adapter, epoch, app, &list);
+            let mut kinds = suspend_unlisted::<S>(system, adapter, epoch, app, &mut list);
             let adopted =
                 adopt::<S>(system, adapter, epoch, &rt.counters.serial, app, element, reads);
             app.release.push(key);
@@ -2503,7 +2633,7 @@ fn ax_event<S: WindowSystem>(
                         }
                     }
                 }
-                Adopted::Transient => {
+                Adopted::Transient | Adopted::NotObservable => {
                     // Not adopted and not lost: the consumer lists the
                     // application again once the window settles.
                     kinds.push(WindowEventKind::EnumerationUnsettled {
@@ -2522,7 +2652,7 @@ fn ax_event<S: WindowSystem>(
                         });
                     }
                 }
-                Adopted::Gone | Adopted::Capped | Adopted::NotObservable => {}
+                Adopted::Gone | Adopted::Capped => {}
             }
             kinds
         }
