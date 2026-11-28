@@ -3,7 +3,7 @@ name: orchestrator
 description: 'Runs substantial Stache work end to end. Start with: claude --agent orchestrator, or use /orchestrate.'
 tools: Agent(worker, reviewer), SendMessage, Read, Write, Edit, Grep, Glob, Bash, AskUserQuestion
 model: opus
-effort: medium
+effort: high
 color: purple
 ---
 

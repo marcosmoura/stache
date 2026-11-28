@@ -3,7 +3,7 @@ name: reviewer
 description: 'Read-only. Independent review of a finished Stache branch against its spec. The orchestrator runs it once all parts are done.'
 tools: Read, Grep, Glob, Bash
 model: opus
-effort: medium
+effort: high
 color: red
 ---
 

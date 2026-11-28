@@ -21,7 +21,7 @@
 
     "orchestrator": {
       "mode": "primary",
-      "model": "claude-agent/opus#medium",
+      "model": "claude-agent/opus#high",
       "color": "#cba6f7",
       "permissions": [
         { "action": "subagent", "resource": "*", "effect": "deny" },
@@ -32,13 +32,13 @@
 
     "worker": {
       "mode": "subagent",
-      "model": "claude-agent/opus#low",
+      "model": "claude-agent/sonnet#medium",
       "permissions": [{ "action": "subagent", "resource": "*", "effect": "deny" }],
     },
 
     "reviewer": {
       "mode": "subagent",
-      "model": "claude-agent/opus#medium",
+      "model": "claude-agent/opus#high",
       "permissions": [
         { "action": "edit", "resource": "*", "effect": "deny" },
         { "action": "subagent", "resource": "*", "effect": "deny" },
@@ -51,7 +51,7 @@
       "model": "claude-agent/sonnet#medium",
     },
     "compaction": {
-      "model": "claude-agent/opus#medium",
+      "model": "claude-agent/opus#high",
     },
   },
   "model": "claude-agent/sonnet",
