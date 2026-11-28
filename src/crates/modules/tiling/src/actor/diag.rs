@@ -26,12 +26,23 @@ pub struct Diag {
     faults: Vec<String>,
     /// Failed applications: the reason and the label, kept so an application
     /// that terminates while failed is still named.
-    failed: BTreeMap<ApplicationId, (String, String)>,
+    failed: BTreeMap<ApplicationId, Failed>,
     truncated: BTreeSet<ApplicationId>,
     no_frame: BTreeMap<DisplayId, NoFrameReason>,
     intent_sequence: u64,
     /// The application last reported kept on screen.
     kept_last: std::cell::Cell<Option<ApplicationId>>,
+}
+
+/// A failed application as last reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Failed {
+    reason: String,
+    /// Kept so an application that terminates while failed is still named.
+    name: String,
+    /// The failure was logged as a warning (not a transient one the timed
+    /// retries were still handling), so its recovery is worth an info line.
+    warned: bool,
 }
 
 /// A display held back only until the host's topology catches up.
@@ -348,36 +359,50 @@ impl Diag {
             }
             self.faults = faults;
         }
-        let failed: BTreeMap<ApplicationId, (String, String)> = state
-            .startup
-            .failed
-            .iter()
-            .map(|application| {
-                let reason = state
-                    .startup
-                    .failure_reasons
-                    .get(application)
-                    .cloned()
-                    .unwrap_or_else(|| "tracking failed".to_owned());
-                (*application, (reason, label(state, *application)))
-            })
-            .collect();
-        for (application, (reason, name)) in &failed {
-            if self.failed.get(application).map(|(kept, _)| kept) != Some(reason) {
-                let retries = state.startup.retries.get(application).copied().unwrap_or(0);
-                logger.warn(format!(
-                    "tiling: {name} excluded, only its own windows wait: {reason} (retries {retries})"
-                ));
-            }
+        let mut failed: BTreeMap<ApplicationId, Failed> = BTreeMap::new();
+        for application in &state.startup.failed {
+            let reason = state
+                .startup
+                .failure_reasons
+                .get(application)
+                .cloned()
+                .unwrap_or_else(|| "tracking failed".to_owned());
+            let name = label(state, *application);
+            let warned = match self.failed.get(application) {
+                Some(kept) if kept.reason == reason => kept.warned,
+                _ => {
+                    let retries = state.startup.retries.get(application).copied().unwrap_or(0);
+                    let line = format!(
+                        "tiling: {name} excluded, only its own windows wait: {reason} (retries \
+                         {retries})"
+                    );
+                    // A transient failure is retried on a timer (a launching
+                    // application usually answers within a moment); running
+                    // out of those retries is its own warning.
+                    if state.startup.transient.contains(application) {
+                        logger.debug(format!("{line}; retrying"));
+                        false
+                    } else {
+                        logger.warn(line);
+                        true
+                    }
+                }
+            };
+            failed.insert(*application, Failed { reason, name, warned });
         }
-        for (application, (_, name)) in &self.failed {
+        for (application, kept) in &self.failed {
             if failed.contains_key(application) {
                 continue;
             }
-            if state.apps.contains_key(application) {
-                logger.info(format!("tiling: {name} recovered"));
+            let line = if state.apps.contains_key(application) {
+                format!("tiling: {} recovered", kept.name)
             } else {
-                logger.info(format!("tiling: {name} terminated while excluded"));
+                format!("tiling: {} terminated while excluded", kept.name)
+            };
+            if kept.warned {
+                logger.info(line);
+            } else {
+                logger.debug(line);
             }
         }
         self.failed = failed;
@@ -575,5 +600,33 @@ mod tests {
         ];
         let frames: Vec<&String> = lines.iter().filter(|line| line.contains("frames on")).collect();
         assert_eq!(frames, expected.iter().collect::<Vec<_>>(), "{lines:?}");
+    }
+
+    #[test]
+    fn a_transient_failure_retried_on_the_timer_is_debug_until_the_retries_run_out() {
+        let mut feed = Feed::new(1);
+        let state = ready("", &[info(1, "com.a", "A")], &mut feed);
+        let (state, _) = step(
+            state,
+            feed.input(WindowEventKind::EnumerationAborted {
+                application: app(1),
+                reason: EnumerationAbort::DeadlineExceeded,
+            }),
+        );
+        let (mut diag, lines) = diag();
+        diag.observe(&state);
+        let (state, _) = step(state, feed.complete(app(1)));
+        diag.observe(&state);
+        let lines = lines.0.lock().expect("lines").clone();
+        assert!(
+            lines.iter().any(|line| line.starts_with("debug tiling: A (com.a) excluded")
+                && line.ends_with("; retrying")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line == "debug tiling: A (com.a) recovered"),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|line| line.starts_with("warn")), "{lines:?}");
     }
 }
