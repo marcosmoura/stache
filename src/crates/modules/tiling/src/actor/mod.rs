@@ -43,7 +43,9 @@ use crate::state::{
     AppInfo, Cause, CompletionResult, Effect, Health, HealthFault, Input, Phase, Scope, Stamp,
     TabOutbox, TilingSnapshot, TilingState, transition,
 };
-use crate::visibility::{ApplicationActions, Exec, Observation, Planned, VisibilityControl};
+use crate::visibility::{
+    ApplicationActions, Exec, FallbackDone, Observation, Planned, VisibilityControl,
+};
 use crate::workspaces::visibility_requirement;
 
 /// Inputs processed before the loop re-checks cancellation and timers.
@@ -394,15 +396,23 @@ impl EffectEnv {
                 }
             }
             Effect::HideFallback { stamp } => {
-                for (application, sent) in
-                    self.visibility.execute_deferred_fallbacks(&self.exec(stamp))
-                {
-                    self.hide_finished(stamp, application, sent);
+                for done in self.visibility.execute_deferred_fallbacks(&self.exec(stamp)) {
+                    match done {
+                        FallbackDone::Hide(application, sent) => {
+                            self.hide_finished(stamp, application, sent);
+                        }
+                        FallbackDone::Unhide(application) => {
+                            self.complete(stamp, CompletionResult::Visibility(application));
+                        }
+                    }
                 }
             }
             Effect::UnhideApp { stamp, application } => {
-                self.visibility.execute_unhide(&self.exec(stamp), application);
-                self.complete(stamp, CompletionResult::Visibility(application));
+                // A refused unhide's fallback waits for the batch's
+                // `HideFallback`, which completes it.
+                if self.visibility.execute_unhide(&self.exec(stamp), application) {
+                    self.complete(stamp, CompletionResult::Visibility(application));
+                }
             }
             Effect::ActivateApp { stamp, application } => {
                 self.visibility.execute_activate(&self.exec(stamp), application);
@@ -1556,6 +1566,21 @@ impl Engine {
         };
         self.diag.planned(state, &planned);
         self.diag.kept_last(state, requirement.kept_last);
+        visibility.name_apps(
+            planned
+                .iter()
+                .map(|request| match request {
+                    Planned::Hide(application)
+                    | Planned::Unhide(application)
+                    | Planned::Activate(application) => *application,
+                })
+                .chain(focus.iter().filter_map(|effect| match effect {
+                    Effect::Focus { window, .. } => Some(window.application()),
+                    _ => None,
+                }))
+                .map(|application| (application, diag::label(state, application))),
+            &live,
+        );
         let host = |application| requirement.app(application).is_some_and(|app| app.host);
         let early: Vec<ApplicationId> = planned
             .iter()
@@ -1595,15 +1620,19 @@ impl Engine {
                         }
                         Planned::Hide(_) => continue,
                     };
-                    if let Err(error) = self.runner.submit(effect) {
-                        visibility.cancel_planned(request);
-                        self.note_runner_error(error);
+                    match self.runner.submit(effect) {
+                        Ok(()) => kept_fallbacks |= matches!(request, Planned::Unhide(_)),
+                        Err(error) => {
+                            visibility.cancel_planned(request);
+                            self.note_runner_error(error);
+                        }
                     }
                 }
                 Outgoing::Transition(effect) => self.dispatch_one(effect),
             }
         }
-        // The fallbacks of refused hides go last, after every show.
+        // The fallbacks of refused hides and unhides go last, after every
+        // other send.
         if kept_fallbacks || self.fallback_owed {
             let submitted = self.runner.submit(Effect::HideFallback { stamp });
             self.fallback_owed = submitted.is_err();

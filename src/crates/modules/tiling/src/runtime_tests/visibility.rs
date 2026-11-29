@@ -294,6 +294,54 @@ fn a_refused_hides_fallback_does_not_delay_the_unhides() {
     );
 }
 
+/// A refused public unhide's `AXHidden` fallback is deferred like a hide's:
+/// while it is held (a slow application), the switch's activation is already
+/// sent, and once it reads back shown the record is released.
+#[test]
+fn a_refused_unhides_fallback_does_not_delay_the_activation() {
+    let mut v = v();
+    let _a1 = v.window(0, 1);
+    v.authorize();
+    v.intent(Intent::FocusWorkspace("b".into()));
+    v.lifecycle(0, LifecycleKind::Hidden);
+    let _b1 = v.window(1, 1);
+    v.activated(2);
+    let mark = v.native.backend.sends().len();
+    v.native.backend.refuse_visibility();
+    // B's deferred hide fallback runs first, then A's unhide fallback.
+    for hidden in [true, false] {
+        v.rig.backend.script_hidden(stache_macos::windows::HiddenOutcome::Written {
+            kind: IssuedKind::Applied,
+            status: Ok(()),
+            observed: stache_macos::ax::AxReading::Value(hidden),
+        });
+    }
+    let held = v.rig.backend.hold_hidden_of(v.ids[0]);
+    let watcher = std::thread::spawn({
+        let held = Arc::clone(&held);
+        let native = Arc::clone(&v.native);
+        move || {
+            let entered = held.wait_entered(1, Duration::from_secs(10));
+            let sent = native.backend.sends();
+            held.release();
+            (entered, sent)
+        }
+    });
+    v.intent(Intent::FocusWorkspace("a".into()));
+    let (entered, sent) = watcher.join().expect("watcher");
+    v.native.backend.allow_visibility();
+    assert!(entered, "A's unhide fallback ran");
+    let sent = &sent[mark..];
+    assert!(
+        sent.contains(&hide(v.keys[1]))
+            && sent.contains(&unhide(v.keys[0]))
+            && sent.contains(&FakeSend::Activate(v.keys[0])),
+        "every public send went out before A's fallback: {sent:?}"
+    );
+    v.rig.pump();
+    assert_eq!(v.owned(0), None, "the fallback read back shown: released");
+}
+
 #[test]
 fn only_requirement_driven_hides_and_unhides_with_no_oscillation() {
     let mut v = v();

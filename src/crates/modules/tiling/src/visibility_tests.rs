@@ -20,8 +20,9 @@ use crate::backend::{FakeBackendCall, FakeWindowBackend, WindowBackend};
 use crate::state::WorkspaceId;
 use crate::test_support::app;
 use crate::visibility::{
-    ApplicationActions, ApplicationActionsSource, Exec, HideEvidence, Ledger, Observation,
-    Ownership, Planned, Report, UnhideEvidence, VisibilityControl,
+    ApplicationActions, ApplicationActionsSource, Exec, FallbackDone, FallbackTiming, HideEvidence,
+    Ledger, Observation, Ownership, Planned, Report, UnhideEvidence, VisibilityControl,
+    timing_line,
 };
 use crate::workspaces::{AppVisibility, VisibilityRequirement};
 
@@ -994,7 +995,10 @@ fn the_runtime_unhide_does_not_settle_or_reread() {
     f.native.backend.refuse_visibility();
     lagging_write(&f);
     let before = f.hidden_calls().len();
-    f.vis.execute_unhide(&f.exec(), f.id(0));
+    let a = f.id(0);
+    assert_eq!(f.plan(vec![entry(a, true, true)]), vec![Planned::Unhide(a)]);
+    assert!(!f.vis.execute_unhide(&f.exec(), a), "the fallback is deferred");
+    let _ = f.vis.execute_deferred_fallbacks(&f.exec());
     assert_eq!(f.hidden_calls().len() - before, 1);
     assert!(
         !f.hidden_calls()
@@ -1434,4 +1438,286 @@ fn a_switch_never_resends_a_hide_that_read_back_hidden() {
         }
         assert_eq!(ledger.owned()[0].reason, None, "never abandoned");
     }
+}
+
+// ------------------------------------------------ deferred fallbacks and timing
+
+/// A refused public unhide defers its `AXHidden` fallback: while that
+/// fallback is held (a slow application), the batch's later unhide and hide
+/// have already gone out.
+#[test]
+fn a_refused_unhide_with_a_slow_fallback_does_not_delay_the_next_unhide_or_hide() {
+    let f = Fixture::new(&["com.a", "com.b", "com.c"]);
+    let (a, b, c) = (f.id(0), f.id(1), f.id(2));
+    hidden_and_confirmed(&f, 0);
+    hidden_and_confirmed(&f, 1);
+    assert_eq!(
+        f.plan(vec![
+            entry(a, true, true),
+            entry(b, true, true),
+            entry(c, false, false)
+        ]),
+        vec![Planned::Unhide(a), Planned::Unhide(b), Planned::Hide(c)]
+    );
+    f.windows.script_hidden(written(Ok(()), false, IssuedKind::Applied));
+    let held = f.windows.hold_hidden_of(a);
+    let before = f.requests().len();
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            f.native.backend.refuse_visibility();
+            assert!(!f.vis.execute_unhide(&f.exec(), a), "A's fallback is deferred");
+            f.native.backend.allow_visibility();
+            assert!(f.vis.execute_unhide(&f.exec(), b));
+            assert_eq!(f.vis.execute_public_hides(&f.exec(), &[c]), vec![Some(true)]);
+            f.vis.execute_deferred_fallbacks(&f.exec())
+        });
+        assert!(
+            held.wait_entered(1, Duration::from_secs(10)),
+            "A's fallback is held"
+        );
+        assert_eq!(
+            f.requests().split_off(before),
+            vec![
+                (f.key(0), VisibilityOperation::Unhide),
+                (f.key(1), VisibilityOperation::Unhide),
+                (f.key(2), VisibilityOperation::Hide),
+            ],
+            "B's unhide and C's hide went out before A's slow fallback"
+        );
+        held.release();
+        assert_eq!(run.join().expect("batch"), vec![FallbackDone::Unhide(a)]);
+    });
+    assert_eq!(f.vis.ownership(a), None, "A's fallback read back shown");
+    assert_eq!(f.vis.outstanding(), 0);
+}
+
+/// A deferred hide fallback is not written when the application was already
+/// observed hidden: the public hide answered NO and complied anyway.
+#[test]
+fn a_deferred_hide_fallback_is_skipped_when_the_application_was_observed_hidden() {
+    let f = Fixture::new(&["com.a"]);
+    let a = f.id(0);
+    assert_eq!(f.plan(vec![entry(a, false, false)]), vec![Planned::Hide(a)]);
+    f.native.backend.refuse_visibility();
+    assert_eq!(f.vis.execute_public_hides(&f.exec(), &[a]), vec![None]);
+    f.vis.observe(a, Observation::Hidden);
+    assert_eq!(f.vis.execute_deferred_fallbacks(&f.exec()), vec![
+        FallbackDone::Hide(a, true)
+    ]);
+    assert!(f.hidden_calls().is_empty(), "no AXHidden write");
+    assert_eq!(f.vis.ownership(a), Some(Ownership::Confirmed));
+    assert_eq!(f.vis.outstanding(), 0);
+}
+
+/// Without that observation the deferred hide fallback is written.
+#[test]
+fn a_deferred_hide_fallback_runs_when_the_application_was_not_observed_hidden() {
+    let f = Fixture::new(&["com.a"]);
+    let a = f.id(0);
+    assert_eq!(f.plan(vec![entry(a, false, false)]), vec![Planned::Hide(a)]);
+    f.native.backend.refuse_visibility();
+    f.windows.script_hidden(written(Ok(()), true, IssuedKind::Applied));
+    assert_eq!(f.vis.execute_public_hides(&f.exec(), &[a]), vec![None]);
+    assert_eq!(f.vis.execute_deferred_fallbacks(&f.exec()), vec![
+        FallbackDone::Hide(a, true)
+    ]);
+    assert_eq!(f.hidden_calls(), vec![FakeBackendCall::Hidden(
+        a,
+        HiddenOperation::Set(true)
+    )]);
+    assert_eq!(f.vis.ownership(a), Some(Ownership::Confirmed));
+}
+
+/// A deferred unhide fallback is not written when the application was
+/// already observed shown (the record was released by that observation).
+#[test]
+fn a_deferred_unhide_fallback_is_skipped_when_the_application_was_observed_shown() {
+    let f = Fixture::new(&["com.a"]);
+    let a = f.id(0);
+    hidden_and_confirmed(&f, 0);
+    assert_eq!(f.plan(vec![entry(a, true, true)]), vec![Planned::Unhide(a)]);
+    f.native.backend.refuse_visibility();
+    assert!(!f.vis.execute_unhide(&f.exec(), a));
+    f.vis.observe(a, Observation::Shown);
+    assert_eq!(f.vis.execute_deferred_fallbacks(&f.exec()), vec![
+        FallbackDone::Unhide(a)
+    ]);
+    assert!(f.hidden_calls().is_empty(), "no AXHidden write");
+    assert!(f.vis.owned().is_empty());
+    assert_eq!(f.vis.outstanding(), 0);
+}
+
+/// Without that observation the deferred unhide fallback is written.
+#[test]
+fn a_deferred_unhide_fallback_runs_when_the_application_was_not_observed_shown() {
+    let f = Fixture::new(&["com.a"]);
+    let a = f.id(0);
+    hidden_and_confirmed(&f, 0);
+    assert_eq!(f.plan(vec![entry(a, true, true)]), vec![Planned::Unhide(a)]);
+    f.native.backend.refuse_visibility();
+    f.windows.script_hidden(written(Ok(()), false, IssuedKind::Applied));
+    assert!(!f.vis.execute_unhide(&f.exec(), a));
+    assert!(
+        f.hidden_calls().is_empty(),
+        "nothing written before the deferred run"
+    );
+    assert_eq!(f.vis.execute_deferred_fallbacks(&f.exec()), vec![
+        FallbackDone::Unhide(a)
+    ]);
+    assert_eq!(f.hidden_calls(), vec![FakeBackendCall::Hidden(
+        a,
+        HiddenOperation::Set(false)
+    )]);
+    assert!(f.vis.owned().is_empty(), "the readback said shown");
+    assert_eq!(f.vis.outstanding(), 0);
+}
+
+/// A deferred unhide whose record was replaced by a later hide before the
+/// fallback ran writes nothing and leaves the newer record alone.
+#[test]
+fn a_deferred_unhide_fallback_never_touches_a_newer_record() {
+    let f = Fixture::new(&["com.a"]);
+    let a = f.id(0);
+    hidden_and_confirmed(&f, 0);
+    assert_eq!(f.plan(vec![entry(a, true, true)]), vec![Planned::Unhide(a)]);
+    f.native.backend.refuse_visibility();
+    assert!(!f.vis.execute_unhide(&f.exec(), a));
+    f.vis.observe(a, Observation::Shown);
+    assert_eq!(f.plan(vec![entry(a, false, false)]), vec![Planned::Hide(a)]);
+    let _ = f.vis.execute_deferred_fallbacks(&f.exec());
+    assert!(f.hidden_calls().is_empty());
+    assert_eq!(
+        f.vis.ownership(a),
+        Some(Ownership::PendingIssued),
+        "the new hide is in flight"
+    );
+    assert_eq!(f.vis.outstanding(), 1, "only the new hide is outstanding");
+}
+
+/// The stop-time restore never defers: a refused unhide writes `AXHidden`
+/// inline and stays owed without a confirming readback.
+#[test]
+fn a_restore_unhide_is_never_deferred_and_keeps_its_readback() {
+    let f = Fixture::new(&["com.a"]);
+    hidden_and_confirmed(&f, 0);
+    f.native.backend.refuse_visibility();
+    for _ in 0..40 {
+        lagging_write(&f);
+    }
+    let outcome = f.vis.restore(&f.exec(), Duration::from_millis(400));
+    assert!(!outcome.is_complete(), "{outcome:?}");
+    assert!(
+        f.hidden_calls()
+            .contains(&FakeBackendCall::Hidden(f.id(0), HiddenOperation::Set(false))),
+        "written inline"
+    );
+    assert!(
+        f.vis.execute_deferred_fallbacks(&f.exec()).is_empty(),
+        "nothing deferred"
+    );
+}
+
+/// Abandoned deferred unhides are reported failed, so nothing stays
+/// outstanding.
+#[test]
+fn an_abandoned_deferred_unhide_is_reported_failed() {
+    let f = Fixture::new(&["com.a"]);
+    let a = f.id(0);
+    hidden_and_confirmed(&f, 0);
+    assert_eq!(f.plan(vec![entry(a, true, true)]), vec![Planned::Unhide(a)]);
+    f.native.backend.refuse_visibility();
+    assert!(!f.vis.execute_unhide(&f.exec(), a));
+    assert!(
+        f.vis.abandon_deferred_fallbacks().is_empty(),
+        "no hide was abandoned"
+    );
+    assert_eq!(f.vis.outstanding(), 0);
+    assert_eq!(f.vis.owned()[0].unhide_failures, 1);
+}
+
+#[test]
+fn the_timing_line_names_the_operation_outcome_and_durations() {
+    let millis = Duration::from_micros(1_250);
+    assert_eq!(
+        timing_line(
+            "Ghostty (com.mitchellh.ghostty)",
+            "hide",
+            Some(("Refused", millis)),
+            &FallbackTiming::Deferred
+        ),
+        "timing Ghostty (com.mitchellh.ghostty) hide: public Refused in 1.2 ms; fallback deferred"
+    );
+    assert_eq!(
+        timing_line("A", "unhide", Some(("Requested", millis)), &FallbackTiming::None),
+        "timing A unhide: public Requested in 1.2 ms; no fallback"
+    );
+    assert_eq!(
+        timing_line(
+            "A",
+            "hide fallback",
+            None,
+            &FallbackTiming::Ran("Confirmed".to_owned(), Duration::from_millis(92))
+        ),
+        "timing A hide fallback: fallback AXHidden Confirmed in 92.0 ms"
+    );
+    assert_eq!(
+        timing_line(
+            "A",
+            "hide fallback",
+            None,
+            &FallbackTiming::Skipped("already observed hidden")
+        ),
+        "timing A hide fallback: fallback skipped, already observed hidden"
+    );
+}
+
+#[derive(Default)]
+struct Lines(Mutex<Vec<String>>);
+
+impl stache_sdk::Logger for Lines {
+    fn log(&self, record: stache_sdk::LogRecord) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!("{} {}", record.level, record.message));
+    }
+}
+
+/// Every send logs one debug timing line, named as the diag names the
+/// application; a refused one says its fallback was deferred, and the
+/// deferred fallback logs its own.
+#[test]
+fn each_visibility_send_logs_a_debug_timing_line() {
+    let f = Fixture::new(&["com.a"]);
+    let a = f.id(0);
+    let lines = Arc::new(Lines::default());
+    f.vis.set_logger(
+        Some(stache_sdk::ScopedLogger::new(
+            Arc::clone(&lines) as Arc<dyn stache_sdk::Logger>,
+            stache_sdk::ModuleId::new("tiling"),
+            stache_sdk::Operation::Start,
+        )),
+        crate::logclock::LogOrigin::default(),
+    );
+    f.vis.name_apps([(a, "A (com.a)".to_owned())], &live);
+    assert_eq!(f.plan(vec![entry(a, false, false)]), vec![Planned::Hide(a)]);
+    f.native.backend.refuse_visibility();
+    f.windows.script_hidden(written(Ok(()), true, IssuedKind::Applied));
+    let _ = f.vis.execute_public_hides(&f.exec(), &[a]);
+    let _ = f.vis.execute_deferred_fallbacks(&f.exec());
+    let lines = lines.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let timing: Vec<&String> = lines.iter().filter(|line| line.contains("timing")).collect();
+    assert_eq!(timing.len(), 2, "{lines:#?}");
+    assert!(
+        timing[0].starts_with("debug ")
+            && timing[0].contains("tiling visibility: timing A (com.a) hide: public Refused in ")
+            && timing[0].ends_with("fallback deferred"),
+        "{timing:#?}"
+    );
+    assert!(
+        timing[1].contains(
+            "tiling visibility: timing A (com.a) hide fallback: fallback AXHidden Confirmed in "
+        ),
+        "{timing:#?}"
+    );
 }

@@ -1070,9 +1070,69 @@ struct Book {
     armed: BTreeMap<u64, Armed>,
     next_armed: u64,
     focus: VecDeque<FocusReport>,
-    /// Refused public hides whose `AXHidden` fallback runs later in the turn's
-    /// batch, after its shows (see [`VisibilityControl::execute_public_hides`]).
-    deferred_fallbacks: Vec<ApplicationId>,
+    /// Refused public hides and unhides whose `AXHidden` fallback runs later
+    /// in the turn's batch, after its other sends (see
+    /// [`VisibilityControl::execute_public_hides`] and
+    /// [`VisibilityControl::execute_unhide`]).
+    deferred_fallbacks: Vec<Deferred>,
+    /// Display names of the applications the actor planned for, used only by
+    /// the timing lines (see [`VisibilityControl::name_apps`]).
+    names: BTreeMap<ApplicationId, String>,
+}
+
+/// A refused public request whose `AXHidden` fallback was deferred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Deferred {
+    Hide(ApplicationId),
+    Unhide(ApplicationId),
+}
+
+/// One deferred fallback that finished (see
+/// [`VisibilityControl::execute_deferred_fallbacks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackDone {
+    /// A hide, with whether it may have reached the application.
+    Hide(ApplicationId, bool),
+    /// An unhide.
+    Unhide(ApplicationId),
+}
+
+/// What one send's `AXHidden` fallback did, for its timing line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FallbackTiming {
+    /// No fallback was needed.
+    None,
+    /// Deferred until after the batch's other sends.
+    Deferred,
+    /// Not written: the application already complied, as observed.
+    Skipped(&'static str),
+    /// Written (with its readback), with its result and duration.
+    Ran(String, Duration),
+}
+
+/// One timing line of a visibility send (without the `tiling visibility:`
+/// prefix): the application, the operation, the public call's outcome and
+/// duration (`None` for a deferred fallback run on its own), and the fallback.
+#[must_use]
+pub fn timing_line(
+    name: &str,
+    operation: &str,
+    public: Option<(&str, Duration)>,
+    fallback: &FallbackTiming,
+) -> String {
+    let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+    let public = public.map_or_else(String::new, |(outcome, took)| {
+        format!(" public {outcome} in {:.1} ms;", ms(took))
+    });
+    let fallback = match fallback {
+        FallbackTiming::None => "no fallback".to_owned(),
+        FallbackTiming::Deferred => "fallback deferred".to_owned(),
+        FallbackTiming::Skipped(why) => format!("fallback skipped, {why}"),
+        FallbackTiming::Ran(outcome, took) => {
+            format!("fallback AXHidden {outcome} in {:.1} ms", ms(*took))
+        }
+    };
+    format!("timing {name} {operation}:{public} {fallback}")
 }
 
 impl Book {
@@ -1138,11 +1198,25 @@ pub struct Exec<'a> {
 }
 
 /// The result of one unhide before any settle.
+#[derive(Debug)]
 enum UnhideAttempt {
     Done(UnhideEvidence),
     /// A restore's accepted `AXHidden` write was not confirmed by the first
     /// readback; the string is the owed reason.
     Unsettled(String),
+    /// The public unhide was refused and its `AXHidden` fallback deferred.
+    Deferred,
+}
+
+/// Where a refused public unhide's `AXHidden` fallback runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnhideMode {
+    /// At stop: inline, held to its readback.
+    Restore,
+    /// Inline: a focus's own unhide, right before its activation.
+    Inline,
+    /// Deferred after the batch's other sends.
+    Defer,
 }
 
 /// One step of a focus request, in the order it ran.
@@ -1220,6 +1294,50 @@ impl VisibilityControl {
         origin: crate::logclock::LogOrigin,
     ) {
         self.book().ledger.logger = LedgerLog(logger, origin);
+    }
+
+    /// Records the display names the timing lines use, and forgets those of
+    /// applications that are no longer `live`. Does nothing without a logger.
+    pub fn name_apps(
+        &self,
+        names: impl IntoIterator<Item = (ApplicationId, String)>,
+        live: &dyn Fn(ApplicationId) -> bool,
+    ) {
+        let mut book = self.book();
+        if book.ledger.logger.0.is_none() {
+            return;
+        }
+        book.names.retain(|application, _| live(*application));
+        book.names.extend(names);
+    }
+
+    /// Logs one send's timing line (debug), never under the `book` lock.
+    fn log_timing(
+        &self,
+        application: ApplicationId,
+        operation: &str,
+        public: Option<(&dyn std::fmt::Debug, Duration)>,
+        fallback: &FallbackTiming,
+    ) {
+        let (logger, origin, name) = {
+            let book = self.book();
+            let Some(logger) = book.ledger.logger.0.clone() else {
+                return;
+            };
+            (
+                logger,
+                book.ledger.logger.1,
+                book.names.get(&application).cloned(),
+            )
+        };
+        let name = name.unwrap_or_else(|| format!("{application:?}"));
+        let outcome = public.map(|(outcome, took)| (format!("{outcome:?}"), took));
+        let public = outcome.as_ref().map(|(outcome, took)| (outcome.as_str(), *took));
+        logger.debug(format!(
+            "{} tiling visibility: {}",
+            origin.stamp(),
+            timing_line(&name, operation, public, fallback)
+        ));
     }
 
     /// Seals: no new normal hide or unhide, and every armed one-shot
@@ -1533,7 +1651,7 @@ impl VisibilityControl {
         }
         for index in refused {
             let application = applications[index];
-            let evidence = self.hide_fallback(exec, application);
+            let evidence = self.run_hide_fallback(exec, application);
             sent[index] = self.finish_hide(application, evidence);
         }
         sent
@@ -1558,45 +1676,151 @@ impl VisibilityControl {
             .map(|&application| {
                 let evidence = self.hide_public(exec, application);
                 if evidence.is_none() {
-                    self.book().deferred_fallbacks.push(application);
+                    self.book().deferred_fallbacks.push(Deferred::Hide(application));
                 }
                 evidence.map(|evidence| self.finish_hide(application, evidence))
             })
             .collect()
     }
 
-    /// Runs the `AXHidden` fallbacks kept by [`Self::execute_public_hides`],
-    /// oldest first. Returns each application with whether a hide may have
-    /// reached it.
+    /// Runs the `AXHidden` fallbacks kept by [`Self::execute_public_hides`]
+    /// and [`Self::execute_unhide`], oldest first. A fallback whose
+    /// application was already observed hidden (or shown) is not written.
+    /// Returns each finished request.
     #[allow(
         clippy::must_use_candidate,
-        reason = "the planned hides' results are also reported"
+        reason = "the planned requests' results are also reported"
     )]
-    pub fn execute_deferred_fallbacks(&self, exec: &Exec<'_>) -> Vec<(ApplicationId, bool)> {
+    pub fn execute_deferred_fallbacks(&self, exec: &Exec<'_>) -> Vec<FallbackDone> {
         let deferred = std::mem::take(&mut self.book().deferred_fallbacks);
         deferred
             .into_iter()
-            .map(|application| {
-                let evidence = self.hide_fallback(exec, application);
-                (application, self.finish_hide(application, evidence))
+            .map(|request| match request {
+                Deferred::Hide(application) => {
+                    let evidence = self.run_hide_fallback(exec, application);
+                    FallbackDone::Hide(application, self.finish_hide(application, evidence))
+                }
+                Deferred::Unhide(application) => {
+                    self.run_unhide_fallback(exec, application);
+                    FallbackDone::Unhide(application)
+                }
             })
             .collect()
     }
 
     /// The kept fallbacks will never run (the effects thread was cancelled or
-    /// stopped): each refused hide is reported not sent. Returns them.
+    /// stopped): each refused hide is reported not sent and each refused
+    /// unhide failed. Returns the hides.
     #[allow(
         clippy::must_use_candidate,
-        reason = "the planned hides' results are also reported"
+        reason = "the planned requests' results are also reported"
     )]
     pub fn abandon_deferred_fallbacks(&self) -> Vec<ApplicationId> {
         let deferred = std::mem::take(&mut self.book().deferred_fallbacks);
-        for &application in &deferred {
-            let evidence =
-                HideEvidence::NotSent("hide refused; AXHidden fallback not run".to_owned());
-            self.finish_hide(application, evidence);
+        let mut hides = Vec::new();
+        for request in deferred {
+            match request {
+                Deferred::Hide(application) => {
+                    let evidence =
+                        HideEvidence::NotSent("hide refused; AXHidden fallback not run".to_owned());
+                    self.finish_hide(application, evidence);
+                    hides.push(application);
+                }
+                Deferred::Unhide(application) => {
+                    let evidence = UnhideEvidence::Failed(
+                        "unhide refused; AXHidden fallback not run".to_owned(),
+                    );
+                    self.report(Report::Unhide(application, evidence));
+                }
+            }
         }
-        deferred
+        hides
+    }
+
+    /// A refused hide's `AXHidden` fallback, unless the hidden notification of
+    /// our in-flight hide was already observed: then the application complied
+    /// with the public hide after all and nothing is written.
+    fn run_hide_fallback(&self, exec: &Exec<'_>, application: ApplicationId) -> HideEvidence {
+        let complied = {
+            let mut book = self.book();
+            book.fold();
+            book.ledger
+                .entries
+                .get(&application)
+                .is_some_and(|entry| entry.hide_inflight && entry.hidden_seen && !entry.shown_seen)
+        };
+        if complied {
+            self.log_timing(
+                application,
+                "hide fallback",
+                None,
+                &FallbackTiming::Skipped("already observed hidden"),
+            );
+            return HideEvidence::Confirmed;
+        }
+        let started = Instant::now();
+        let evidence = self.hide_fallback(exec, application);
+        self.log_timing(
+            application,
+            "hide fallback",
+            None,
+            &FallbackTiming::Ran(format!("{evidence:?}"), started.elapsed()),
+        );
+        evidence
+    }
+
+    /// A refused unhide's deferred `AXHidden` fallback, unless our unhide is
+    /// no longer pending: its shown notification was observed (the record was
+    /// released), the instance is gone, or a newer record replaced it. Then
+    /// nothing is written.
+    fn run_unhide_fallback(&self, exec: &Exec<'_>, application: ApplicationId) {
+        let pending = {
+            let mut book = self.book();
+            book.fold();
+            book.ledger.entries.get(&application).map(|entry| entry.unhide_inflight)
+        };
+        match pending {
+            Some(true) => {}
+            None => {
+                // Released by its shown observation (or gone): nothing to fold.
+                self.log_timing(
+                    application,
+                    "unhide fallback",
+                    None,
+                    &FallbackTiming::Skipped("already observed shown"),
+                );
+                self.report(Report::Unhide(application, UnhideEvidence::Shown));
+                return;
+            }
+            Some(false) => {
+                // A newer record (a later hide) owns the entry now: the
+                // unhide's result must not be folded into it.
+                self.log_timing(
+                    application,
+                    "unhide fallback",
+                    None,
+                    &FallbackTiming::Skipped("already observed shown; a newer request is pending"),
+                );
+                let mut book = self.book();
+                book.outstanding = book.outstanding.saturating_sub(1);
+                drop(book);
+                self.shared.idle.notify_all();
+                return;
+            }
+        }
+        let started = Instant::now();
+        let evidence = match self.unhide_fallback(exec, application, false) {
+            UnhideAttempt::Done(evidence) => evidence,
+            UnhideAttempt::Unsettled(reason) => UnhideEvidence::Failed(reason),
+            UnhideAttempt::Deferred => unreachable!("a fallback is never deferred again"),
+        };
+        self.log_timing(
+            application,
+            "unhide fallback",
+            None,
+            &FallbackTiming::Ran(format!("{evidence:?}"), started.elapsed()),
+        );
+        self.report(Report::Unhide(application, evidence));
     }
 
     fn finish_hide(&self, application: ApplicationId, evidence: HideEvidence) -> bool {
@@ -1617,8 +1841,16 @@ impl VisibilityControl {
         let Some(id) = self.arm(Armed::Visibility(authorization.clone())) else {
             return Some(HideEvidence::NotSent("sealed".to_owned()));
         };
+        let started = Instant::now();
         let public = actions.hide(&authorization);
+        let took = started.elapsed();
         self.disarm(id);
+        let fallback = if public == VisibilityOutcome::Refused {
+            FallbackTiming::Deferred
+        } else {
+            FallbackTiming::None
+        };
+        self.log_timing(application, "hide", Some((&public, took)), &fallback);
         Some(match public {
             VisibilityOutcome::Requested => HideEvidence::Sent,
             VisibilityOutcome::Refused => return None,
@@ -1663,8 +1895,16 @@ impl VisibilityControl {
             let Some(id) = self.arm(Armed::Activation(authorization.clone())) else {
                 return false;
             };
+            let started = Instant::now();
             let activation = actions.activate(&authorization);
+            let took = started.elapsed();
             self.disarm(id);
+            self.log_timing(
+                application,
+                "activate",
+                Some((&activation, took)),
+                &FallbackTiming::None,
+            );
             matches!(
                 activation,
                 ActivationOutcome::Requested | ActivationOutcome::Uncertain(_)
@@ -1673,8 +1913,15 @@ impl VisibilityControl {
         self.report(Report::Activate(application, sent));
     }
 
-    /// Runs one planned unhide.
-    pub fn execute_unhide(&self, exec: &Exec<'_>, application: ApplicationId) {
+    /// Runs one planned unhide. A refused public unhide's `AXHidden` fallback
+    /// is deferred to [`Self::execute_deferred_fallbacks`], so a slow
+    /// application never holds up the batch's later sends. Returns whether the
+    /// unhide finished (was reported); `false` while its fallback is deferred.
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "the planned unhide's result is also reported"
+    )]
+    pub fn execute_unhide(&self, exec: &Exec<'_>, application: ApplicationId) -> bool {
         let probe = self.book().ledger.entries.get(&application).is_some_and(|entry| entry.probe);
         if probe
             && Self::ax_read_hidden(exec, application, Instant::now() + VISIBILITY_DEADLINE)
@@ -1682,21 +1929,24 @@ impl VisibilityControl {
         {
             self.book().ledger.note(format!("{application:?}: desktop host already shown"));
             self.report(Report::Unhide(application, UnhideEvidence::Shown));
-            return;
+            return true;
         }
-        let evidence = self.unhide_evidence(exec, application, false);
-        self.report(Report::Unhide(application, evidence));
-    }
-
-    fn unhide_evidence(
-        &self,
-        exec: &Exec<'_>,
-        application: ApplicationId,
-        restoring: bool,
-    ) -> UnhideEvidence {
-        match self.unhide_attempt(exec, application, restoring) {
+        let evidence = match self.unhide_attempt(exec, application, UnhideMode::Defer) {
             UnhideAttempt::Done(evidence) => evidence,
             UnhideAttempt::Unsettled(reason) => UnhideEvidence::Failed(reason),
+            UnhideAttempt::Deferred => return false,
+        };
+        self.report(Report::Unhide(application, evidence));
+        true
+    }
+
+    /// An unhide whose fallback (if any) runs inline: a focus's own unhide,
+    /// which its activation follows.
+    fn unhide_evidence(&self, exec: &Exec<'_>, application: ApplicationId) -> UnhideEvidence {
+        match self.unhide_attempt(exec, application, UnhideMode::Inline) {
+            UnhideAttempt::Done(evidence) => evidence,
+            UnhideAttempt::Unsettled(reason) => UnhideEvidence::Failed(reason),
+            UnhideAttempt::Deferred => unreachable!("an inline unhide is never deferred"),
         }
     }
 
@@ -1712,8 +1962,9 @@ impl VisibilityControl {
         &self,
         exec: &Exec<'_>,
         application: ApplicationId,
-        restoring: bool,
+        mode: UnhideMode,
     ) -> UnhideAttempt {
+        let restoring = mode == UnhideMode::Restore;
         let Some(actions) = exec.actions else {
             return UnhideAttempt::Done(UnhideEvidence::Failed(
                 "application control unavailable".to_owned(),
@@ -1731,10 +1982,44 @@ impl VisibilityControl {
                 }
             }
         };
+        let started = Instant::now();
         let public = actions.unhide(&authorization);
+        let took = started.elapsed();
         if let Some(id) = id {
             self.disarm(id);
         }
+        let operation = if restoring {
+            "restore unhide"
+        } else {
+            "unhide"
+        };
+        if public == VisibilityOutcome::Refused {
+            if mode == UnhideMode::Defer {
+                self.book().deferred_fallbacks.push(Deferred::Unhide(application));
+                self.log_timing(
+                    application,
+                    operation,
+                    Some((&public, took)),
+                    &FallbackTiming::Deferred,
+                );
+                return UnhideAttempt::Deferred;
+            }
+            let fallback_started = Instant::now();
+            let attempt = self.unhide_fallback(exec, application, restoring);
+            self.log_timing(
+                application,
+                operation,
+                Some((&public, took)),
+                &FallbackTiming::Ran(format!("{attempt:?}"), fallback_started.elapsed()),
+            );
+            return attempt;
+        }
+        self.log_timing(
+            application,
+            operation,
+            Some((&public, took)),
+            &FallbackTiming::None,
+        );
         let evidence = match public {
             // `Requested` means the native unhide call returned true. The public
             // path has no confirming channel, so it counts as cleared (also in
@@ -1743,29 +2028,38 @@ impl VisibilityControl {
             // to that readback.
             VisibilityOutcome::Requested => UnhideEvidence::Sent,
             VisibilityOutcome::Stale => UnhideEvidence::Gone,
-            VisibilityOutcome::Refused => {
-                match self.ax_write(exec, application, false, restoring) {
-                    HiddenOutcome::Written { status: Ok(()), observed, .. } => {
-                        if observed == stache_macos::ax::AxReading::Value(false) {
-                            UnhideEvidence::Shown
-                        } else if restoring {
-                            // An accepted write without a confirming readback
-                            // proves nothing: the record stays owed (spec 06:
-                            // an uncertain unhide remains pending).
-                            return UnhideAttempt::Unsettled(format!(
-                                "AXHidden write accepted but not confirmed by readback ({observed:?})"
-                            ));
-                        } else {
-                            UnhideEvidence::Sent
-                        }
-                    }
-                    other => UnhideEvidence::Failed(format!("unhide refused; fallback {other:?}")),
-                }
-            }
             VisibilityOutcome::Uncertain(error) => {
                 UnhideEvidence::Failed(format!("unhide not acknowledged: {error}"))
             }
             other => UnhideEvidence::Failed(format!("{other:?}")),
+        };
+        UnhideAttempt::Done(evidence)
+    }
+
+    /// The `AXHidden(false)` fallback of a refused public unhide, with its
+    /// readback. A restore holds it to that readback (`Unsettled` otherwise).
+    fn unhide_fallback(
+        &self,
+        exec: &Exec<'_>,
+        application: ApplicationId,
+        restoring: bool,
+    ) -> UnhideAttempt {
+        let evidence = match self.ax_write(exec, application, false, restoring) {
+            HiddenOutcome::Written { status: Ok(()), observed, .. } => {
+                if observed == stache_macos::ax::AxReading::Value(false) {
+                    UnhideEvidence::Shown
+                } else if restoring {
+                    // An accepted write without a confirming readback proves
+                    // nothing: the record stays owed (spec 06: an uncertain
+                    // unhide remains pending).
+                    return UnhideAttempt::Unsettled(format!(
+                        "AXHidden write accepted but not confirmed by readback ({observed:?})"
+                    ));
+                } else {
+                    UnhideEvidence::Sent
+                }
+            }
+            other => UnhideEvidence::Failed(format!("unhide refused; fallback {other:?}")),
         };
         UnhideAttempt::Done(evidence)
     }
@@ -1800,7 +2094,7 @@ impl VisibilityControl {
                 claimed
             };
             if claimed {
-                let evidence = self.unhide_evidence(exec, application, false);
+                let evidence = self.unhide_evidence(exec, application);
                 steps.push(FocusStep::Unhide(evidence.clone()));
                 self.report(Report::Unhide(application, evidence));
             }
@@ -1810,8 +2104,16 @@ impl VisibilityControl {
                 steps.push(FocusStep::Skipped("sealed"));
                 break 'run;
             };
+            let started = Instant::now();
             let activation = actions.activate(&authorization);
+            let took = started.elapsed();
             self.disarm(id);
+            self.log_timing(
+                application,
+                "activate",
+                Some((&activation, took)),
+                &FallbackTiming::None,
+            );
             let sent = matches!(
                 activation,
                 ActivationOutcome::Requested | ActivationOutcome::Uncertain(_)
@@ -1866,7 +2168,7 @@ impl VisibilityControl {
         let mut cleared = 0;
         let mut unsettled = Vec::new();
         for application in candidates {
-            match self.unhide_attempt(exec, application, true) {
+            match self.unhide_attempt(exec, application, UnhideMode::Restore) {
                 UnhideAttempt::Done(evidence) => {
                     if !matches!(evidence, UnhideEvidence::Failed(_)) {
                         cleared += 1;
@@ -1874,6 +2176,7 @@ impl VisibilityControl {
                     self.book().ledger.restored(application, evidence);
                 }
                 UnhideAttempt::Unsettled(reason) => unsettled.push((application, reason)),
+                UnhideAttempt::Deferred => unreachable!("a restore unhide is never deferred"),
             }
         }
         // The accepted writes are applied asynchronously by their targets, so

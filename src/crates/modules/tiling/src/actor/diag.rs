@@ -54,7 +54,7 @@ const fn waits_for_host(reason: NoFrameReason) -> bool {
 }
 
 /// `Name (bundle.id)` of a known application.
-fn label(state: &TilingState, application: ApplicationId) -> String {
+pub fn label(state: &TilingState, application: ApplicationId) -> String {
     state.apps.get(&application).map_or_else(
         || format!("{application:?}"),
         |record| format!("{} ({})", record.info.name, record.info.bundle_id),
