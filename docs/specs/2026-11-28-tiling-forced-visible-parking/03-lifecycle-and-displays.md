@@ -1,5 +1,5 @@
 ---
-status: draft
+status: done
 ---
 
 # 03 — Lifecycle and display changes
@@ -29,3 +29,4 @@ Keeps parked windows correct across display changes, stop and start. Depends on 
 ## Notes
 
 - Native only: AppKit frame autosave across an application relaunch while parked. Documented as a limit in part 04.
+- Implementation decisions (accepted 2026-11-29): the registry cancels the module token, which seals the runtime, before `stop`, so the stop restore runs once in that cancellation listener just before the seal (`stop_slot` calls it too; disable takes the same path). It waits only when windows are parked or restoring, bounded by the 2 s hop. A stranded floating window is always centred whatever `floating.default_position` says, and stranded detection runs on every reveal, once per window.

@@ -29,6 +29,7 @@ mod logclock;
 mod minimum_size;
 mod module;
 mod outcome;
+mod parking;
 mod presets;
 mod published;
 mod reservations;
@@ -122,6 +123,10 @@ pub use outcome::{
     ComponentEvidence, FailureReason, FrameComponents, NotAttemptedReason, OperationOutcome,
     StaleCause, TargetEvidence, classify_frame,
 };
+pub use parking::{
+    PARK_SLIVER_MAX, ParkChanges, ParkTarget, park_accepted, park_display, park_frame, parked_set,
+    restore_settled, target_for, update as update_parking, visible_frames,
+};
 pub use presets::{
     FloatingContext, FloatingTarget, FloatingTrigger, PositionDecision, PositionNoOp, PresetNoOp,
     PresetOutcome, PresetRequest, center_frame, choose_floating_target, default_position,
@@ -145,12 +150,13 @@ pub use state::{
     AppInfo, AppRecord, AttemptStatus, Binding, Cause, CompletionResult, DesiredWindow,
     Diagnostics, DragOutcome, DragRecord, DragReport, Effect, FocusState, FrameAttempt, FrameBook,
     FrameRecord, FrameStatus, Health, HealthFault, Input, MAX_EXTERNAL_ATTEMPTS,
-    MAX_IN_FLIGHT_FRAMES, MAX_INFERENCES, NoFrameReason, ObservedWindow, Phase, RefusedFocus,
-    Scope, ScreenState, Stamp, TilingSnapshot, TilingState, WindowState, WorkspaceId,
-    WorkspaceState, transition,
+    MAX_IN_FLIGHT_FRAMES, MAX_INFERENCES, NoFrameReason, ObservedWindow, ParkBook, ParkRecord,
+    Phase, RefusedFocus, ReleaseCause, RestoreRecord, Scope, ScreenState, Stamp, TilingSnapshot,
+    TilingState, WindowState, WorkspaceId, WorkspaceState, transition,
 };
 pub use status::{
-    TilingRuntimeState, TilingRuntimeStatus, TilingStatusSource, unsupported_features,
+    TilingParkedApp, TilingParkingStatus, TilingRuntimeState, TilingRuntimeStatus,
+    TilingStatusSource, parking_status, unsupported_features,
 };
 pub use tabs::{TabStats, TabsStatus};
 pub use tracking::{
@@ -158,12 +164,12 @@ pub use tracking::{
 };
 pub use visibility::{
     ActionsDirectory, ApplicationActions, ApplicationActionsSource, ControlActionsSource, Exec,
-    FocusReport, FocusStep, HideEvidence, LOG_CAPACITY, Ledger, MAX_UNHIDE_FAILURES, Observation,
-    OwnedApp, Ownership, Planned, Report, RestoreOutcome, UnhideEvidence, VISIBILITY_DEADLINE,
-    VisibilityControl,
+    FocusReport, FocusStep, HideEvidence, LOG_CAPACITY, Ledger, LedgerFact, MAX_UNHIDE_FAILURES,
+    Observation, OwnedApp, Ownership, Planned, Report, RestoreOutcome, UnhideEvidence,
+    VISIBILITY_DEADLINE, VisibilityControl,
 };
 pub use workspaces::{
-    AppVisibility, ConflictKind, Mapping, ReloadError, VisibilityConflict, VisibilityRequirement,
-    WorkspaceSpec, prepare_reload, prepare_reload_from_snapshot, resolve_screen, resolve_target,
-    specs, visibility_requirement,
+    AppVisibility, ConflictKind, ForcedTrigger, Mapping, ReloadError, VisibilityConflict,
+    VisibilityRequirement, WorkspaceSpec, forced_trigger, prepare_reload,
+    prepare_reload_from_snapshot, resolve_screen, resolve_target, specs, visibility_requirement,
 };

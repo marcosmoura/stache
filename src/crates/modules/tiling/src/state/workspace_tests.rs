@@ -2273,3 +2273,1002 @@ fn a_focus_without_a_known_frontmost_application_is_followed() {
     assert!(world.ws("files").visible);
     assert_eq!(world.state.focus.window, Some(files));
 }
+
+// ------------------------------------------ forced-visible parking (part 01)
+
+mod parking {
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::parking::{self as park, parked_set};
+    use crate::visibility::{HideEvidence, Ledger, LedgerFact, Planned, Report};
+    use crate::workspaces::ForcedTrigger;
+
+    fn forced(world: &World, application: ApplicationId) -> Option<ForcedTrigger> {
+        world.requirement().app(application).and_then(|app| app.forced)
+    }
+
+    fn facts(application: ApplicationId, fact: LedgerFact) -> BTreeMap<ApplicationId, LedgerFact> {
+        BTreeMap::from([(application, fact)])
+    }
+
+    /// Browser forced visible by its unmanaged dialog, its window parked.
+    fn parked_world() -> (World, WindowInstance, WindowInstance) {
+        let (mut world, term, files) = dialog_world();
+        activate_for_dialog(&mut world, files);
+        let changes = park::update(&mut world.state);
+        assert_eq!(changes.parked, vec![files]);
+        (world, term, files)
+    }
+
+    fn snapshot_read(world: &mut World, token: WindowInstance, frame: Rect) {
+        let stamp = world.feed.stamp;
+        let mut snap = snapshot(token, "browser", 201);
+        snap.frame = frame_read(frame.x, frame.y, frame.width, frame.height);
+        world.send(Input::Completion {
+            stamp,
+            result: CompletionResult::Snapshot(token, SnapshotOutcome::Snapshot(Box::new(snap))),
+        });
+    }
+
+    fn geometry(world: &mut World, token: WindowInstance, frame: Rect) {
+        let stamp = world.feed.stamp;
+        world.send(Input::Completion {
+            stamp,
+            result: CompletionResult::Geometry(token, frame),
+        });
+    }
+
+    // ------------------------------------------------------------ trigger
+
+    #[test]
+    fn the_unmanaged_mark_forces_the_front_application() {
+        let (mut world, _, files) = dialog_world();
+        activate_for_dialog(&mut world, files);
+        assert_eq!(
+            forced(&world, files.application()),
+            Some(ForcedTrigger::UnmanagedFront)
+        );
+    }
+
+    #[test]
+    fn the_mark_without_the_application_active_does_not_force() {
+        let (mut world, term, files) = dialog_world();
+        activate_for_dialog(&mut world, files);
+        world.state.active_application = Some(term.application());
+        assert_eq!(forced(&world, files.application()), None);
+    }
+
+    #[test]
+    fn ledger_facts_force_through_the_suppression_ambiguous_and_observed_shown() {
+        let (mut world, _, files) = dialog_world();
+        let browser = files.application();
+        assert_eq!(
+            forced(&world, browser),
+            None,
+            "no fact: never forced through the ledger"
+        );
+        let cases = [
+            (
+                LedgerFact {
+                    suppressed: true,
+                    ..LedgerFact::default()
+                },
+                Some(ForcedTrigger::ShownOutside),
+            ),
+            (
+                LedgerFact {
+                    ambiguous: true,
+                    hide_pending: true,
+                    ..LedgerFact::default()
+                },
+                Some(ForcedTrigger::Ambiguous),
+            ),
+            (LedgerFact::default(), Some(ForcedTrigger::ObservedShown)),
+            (
+                LedgerFact {
+                    confirming: true,
+                    ..LedgerFact::default()
+                },
+                None,
+            ),
+        ];
+        for (fact, expected) in cases {
+            world.state.set_ledger_facts(facts(browser, fact));
+            assert_eq!(forced(&world, browser), expected, "{fact:?}");
+        }
+    }
+
+    #[test]
+    fn a_needed_application_and_the_host_finder_are_never_forced() {
+        let (mut world, term, _) = dialog_world();
+        let finder = app(9);
+        let suppressed = LedgerFact {
+            suppressed: true,
+            ..LedgerFact::default()
+        };
+        let mut all = facts(term.application(), suppressed);
+        all.insert(finder, suppressed);
+        world.state.set_ledger_facts(all);
+        world.state.active_application = Some(term.application());
+        world.state.pending_focus.unmanaged = Some(term.application());
+        let requirement = world.requirement();
+        assert_eq!(requirement.app(term.application()).and_then(|a| a.forced), None);
+        let host = requirement.app(finder).expect("finder host");
+        assert!(host.host && host.forced.is_none(), "{host:?}");
+    }
+
+    #[test]
+    fn a_plain_workspace_switch_is_never_forced_through_observed_shown() {
+        let (mut world, _, files) = dialog_world();
+        let browser = files.application();
+        let now = Instant::now();
+        let mut ledger = Ledger::default();
+        let planned = ledger.plan(&world.requirement(), &|_| true, true, now);
+        assert!(planned.contains(&Planned::Hide(browser)), "{planned:?}");
+        // The hide planned this turn.
+        world
+            .state
+            .set_ledger_facts(facts(browser, ledger.fact(browser, &planned, now)));
+        assert_eq!(forced(&world, browser), None);
+        // The confirmation wait.
+        ledger.apply(Report::Hide(browser, HideEvidence::Sent));
+        let later = now + Duration::from_millis(500);
+        world.state.set_ledger_facts(facts(browser, ledger.fact(browser, &[], later)));
+        assert_eq!(forced(&world, browser), None);
+    }
+
+    #[test]
+    fn an_active_application_with_a_focus_read_in_flight_is_never_forced() {
+        let (mut world, _, files) = dialog_world();
+        let browser = files.application();
+        world.state.set_ledger_facts(facts(browser, LedgerFact {
+            suppressed: true,
+            ..LedgerFact::default()
+        }));
+        world.state.active_application = Some(browser);
+        world.state.pending_focus.unmanaged = Some(browser);
+        world.state.pending_focus.inflight.insert(browser);
+        assert_eq!(forced(&world, browser), None);
+    }
+
+    /// Live 2026-11-29: the activated application's read is in flight (slow,
+    /// under load) when its unhide reads it shown: neither the suppression
+    /// (b) nor a hide wanted (c) forces it. Not active, it is forced.
+    #[test]
+    fn an_active_application_whose_focus_read_is_in_flight_is_not_forced_by_the_ledger() {
+        let (mut world, _, files) = dialog_world();
+        let browser = files.application();
+        for fact in [
+            LedgerFact {
+                suppressed: true,
+                ..LedgerFact::default()
+            },
+            LedgerFact::default(),
+        ] {
+            world.state.set_ledger_facts(facts(browser, fact));
+            world.state.active_application = Some(browser);
+            world.state.pending_focus.inflight.insert(browser);
+            assert_eq!(forced(&world, browser), None, "{fact:?}");
+            world.state.pending_focus.inflight.clear();
+            world.state.active_application = None;
+            assert!(forced(&world, browser).is_some(), "{fact:?}");
+        }
+    }
+
+    /// An unresolved read leaves no read in flight while its re-read waits:
+    /// the application is still deciding, and (b) and (c) wait for it.
+    #[test]
+    fn an_active_application_waiting_for_a_focus_re_read_is_not_forced_by_the_ledger() {
+        let (mut world, term, files) = dialog_world();
+        let browser = files.application();
+        world.state.set_ledger_facts(facts(browser, LedgerFact {
+            suppressed: true,
+            ..LedgerFact::default()
+        }));
+        world.state.active_application = Some(browser);
+        world.state.pending_focus.reread = Some((browser, world.state.sequence));
+        assert_eq!(forced(&world, browser), None);
+        // Another application's re-read does not shield it.
+        world.state.pending_focus.reread = Some((term.application(), world.state.sequence));
+        assert_eq!(forced(&world, browser), Some(ForcedTrigger::ShownOutside));
+        // Nor does it shield an application that is not active.
+        world.state.pending_focus.reread = Some((browser, world.state.sequence));
+        world.state.active_application = Some(term.application());
+        assert_eq!(forced(&world, browser), Some(ForcedTrigger::ShownOutside));
+    }
+
+    #[test]
+    fn an_abandoned_hide_while_the_application_reads_shown_is_forced() {
+        let (mut world, _, files) = dialog_world();
+        let browser = files.application();
+        let mut ledger = Ledger::default();
+        ledger.seed_abandoned(browser);
+        let fact = ledger.fact(browser, &[], Instant::now());
+        assert!(!fact.hide_work(), "{fact:?}");
+        world.state.set_ledger_facts(facts(browser, fact));
+        assert_eq!(forced(&world, browser), Some(ForcedTrigger::ObservedShown));
+    }
+
+    // ---------------------------------------------------------------- set
+
+    #[test]
+    fn the_set_excludes_a_dialog_a_minimized_window_and_a_visible_workspace() {
+        let (mut world, term, files) = dialog_world();
+        // The dialog: an unmanaged (too small) AXDialog of the browser.
+        let dialog = world.feed.token(2, 9);
+        let mut snap = snapshot(dialog, "Empty Trash?", 299);
+        snap.subrole = AxReading::Value("AXDialog".to_owned());
+        snap.frame = frame_read(500.0, 300.0, 300.0, 150.0);
+        let input = world.feed.input(WindowEventKind::Snapshot {
+            snapshot: snap,
+            origin: SnapshotOrigin::Created,
+        });
+        world.send(input);
+        assert!(
+            world.state.excluded.contains_key(&dialog),
+            "the dialog is unmanaged"
+        );
+        let minimized = world.add(2, 2, "minimized", 0.0);
+        world.state.windows.get_mut(&minimized).expect("tracked").observed.minimized = true;
+        let shown = world.add(2, 3, "on term", 0.0);
+        activate_for_dialog(&mut world, files);
+        // Move `shown` onto the visible workspace by hand: the set is decided
+        // from the requirement this test pins as forced.
+        let term_ws = world.ws("term").id;
+        for ws in &mut world.state.workspaces {
+            ws.order.retain(|t| *t != shown);
+            if ws.id == term_ws {
+                ws.order.push(shown);
+            }
+        }
+        world.state.windows.get_mut(&shown).expect("tracked").desired.workspace = Some(term_ws);
+        let mut requirement = world.requirement();
+        for app in &mut requirement.apps {
+            if app.application == files.application() {
+                app.forced = Some(ForcedTrigger::UnmanagedFront);
+            }
+        }
+        let set = parked_set(&world.state, &requirement);
+        assert_eq!(set.keys().copied().collect::<Vec<_>>(), vec![files]);
+        assert!(!set.contains_key(&term));
+    }
+
+    // ---------------------------------------------------- end conditions
+
+    #[test]
+    fn a_hidden_observation_releases_with_a_restore_to_home() {
+        let (mut world, _, files) = parked_world();
+        world.send(Input::Lifecycle {
+            kind: LifecycleKind::Hidden,
+            info: info(2, "com.browser", "Browser"),
+        });
+        let changes = park::update(&mut world.state);
+        assert_eq!(changes.released, vec![(files, ReleaseCause::Hidden)]);
+        assert!(world.state.parking.records.is_empty());
+        let restore = &world.state.parking.restores[&files];
+        assert_eq!(restore.home, Rect::new(10.0, 10.0, 800.0, 600.0));
+        assert!(world.requirement().app(files.application()).expect("browser").restore_pending);
+    }
+
+    #[test]
+    fn revealing_the_workspace_releases() {
+        let (mut world, _, files) = parked_world();
+        world.intent(Intent::FocusWorkspace("files".into()));
+        let changes = park::update(&mut world.state);
+        assert_eq!(changes.released, vec![(files, ReleaseCause::Revealed)]);
+    }
+
+    #[test]
+    fn moving_the_window_to_a_visible_workspace_releases() {
+        let (mut world, _, files) = parked_world();
+        let term_ws = world.ws("term").id;
+        for ws in &mut world.state.workspaces {
+            ws.order.retain(|t| *t != files);
+            if ws.id == term_ws {
+                ws.order.push(files);
+            }
+        }
+        world.state.windows.get_mut(&files).expect("tracked").desired.workspace = Some(term_ws);
+        let changes = park::update(&mut world.state);
+        assert_eq!(changes.released, vec![(files, ReleaseCause::Revealed)]);
+    }
+
+    #[test]
+    fn a_close_and_a_termination_drop_the_record() {
+        let (mut world, _, files) = parked_world();
+        let input = world.feed.change(files, WindowChange::Destroyed);
+        world.send(input);
+        let changes = park::update(&mut world.state);
+        assert_eq!(changes.dropped, vec![files]);
+        assert!(world.state.parking.records.is_empty() && world.state.parking.restores.is_empty());
+
+        let (mut world, _, files) = parked_world();
+        world.send(Input::Lifecycle {
+            kind: LifecycleKind::Terminated,
+            info: info(2, "com.browser", "Browser"),
+        });
+        let changes = park::update(&mut world.state);
+        assert_eq!(changes.dropped, vec![files]);
+    }
+
+    #[test]
+    fn a_reload_keeps_records_and_a_removed_workspace_releases_its_windows() {
+        let (mut world, _, files) = parked_world();
+        world.reload(serde_json::json!({"workspaces": [
+            {"name": "term", "rules": [{"app_id": "com.term"}]},
+            {"name": "files", "rules": [{"app_id": "com.browser"}]},
+            {"name": "extra"},
+        ]}));
+        let changes = park::update(&mut world.state);
+        assert!(
+            changes.released.is_empty() && changes.dropped.is_empty(),
+            "{changes:?}"
+        );
+        assert!(world.state.parking.records.contains_key(&files));
+        // `files` removed: its window moves to the visible workspace.
+        world.reload(serde_json::json!({"workspaces": [
+            {"name": "term", "rules": [{"app_id": "com.term"}]},
+        ]}));
+        let changes = park::update(&mut world.state);
+        assert_eq!(changes.released, vec![(files, ReleaseCause::Revealed)]);
+    }
+
+    #[test]
+    fn the_mark_ending_while_visible_keeps_the_windows_parked() {
+        let (mut world, term, files) = parked_world();
+        world.send(Input::Activated(term.application()));
+        assert_eq!(world.state.pending_focus.unmanaged, None);
+        let changes = park::update(&mut world.state);
+        assert_eq!(changes, park::ParkChanges::default());
+        assert!(world.state.parking.records.contains_key(&files));
+    }
+
+    #[test]
+    fn becoming_needed_keeps_parked_windows_and_the_conflict_is_not_counted() {
+        let (mut world, _, files) = parked_world();
+        // A new browser window lands on the visible workspace.
+        let other = world.add(2, 2, "new", 0.0);
+        let term_ws = world.ws("term").id;
+        for ws in &mut world.state.workspaces {
+            ws.order.retain(|t| *t != other);
+            if ws.id == term_ws {
+                ws.order.push(other);
+            }
+        }
+        world.state.windows.get_mut(&other).expect("tracked").desired.workspace = Some(term_ws);
+        let requirement = world.requirement();
+        assert!(requirement.needed(files.application()));
+        assert!(
+            !requirement.conflicts.iter().any(|c| c.application == files.application()
+                && c.kind == ConflictKind::InactiveWindowsStayVisible),
+            "{:?}",
+            requirement.conflicts
+        );
+        let changes = park::update(&mut world.state);
+        assert!(changes.released.is_empty(), "{changes:?}");
+        assert!(world.state.parking.records.contains_key(&files));
+    }
+
+    // --------------------------------------------------------------- home
+
+    #[test]
+    fn home_is_captured_before_the_first_park_and_never_follows_echoes() {
+        let (mut world, _, files) = parked_world();
+        let home = Rect::new(10.0, 10.0, 800.0, 600.0);
+        let record = world.state.parking.records[&files].clone();
+        assert_eq!(record.home, home);
+        // The park echo, then a readback macOS clamped back on screen.
+        geometry(&mut world, files, record.park);
+        snapshot_read(&mut world, files, Rect::new(1880.0, 1040.0, 800.0, 600.0));
+        park::update(&mut world.state);
+        assert_eq!(world.state.parking.records[&files].home, home);
+        assert_eq!(world.state.diagnostics.park_echoes_ignored, 2);
+    }
+
+    // ---------------------------------------------------------- isolation
+
+    // A parked read larger than the target: `minimum_tests`
+    // (`growth_of_a_parked_window_teaches_no_minimum`).
+    #[test]
+    fn parked_frames_record_no_user_span_or_external_deviation() {
+        let (mut world, _, files) = parked_world();
+        let before = world.state.frames.records.get(&files).cloned();
+        let frame = Rect::new(1900.0, 1000.0, 800.0, 600.0);
+        frames::note_user_span(&mut world.state, &[(files, frame, frame)]);
+        frames::force_deviating(&mut world.state, &[files]);
+        frames::reset_externals(&mut world.state, &[files]);
+        assert_eq!(world.state.frames.records.get(&files).cloned(), before);
+    }
+
+    #[test]
+    fn a_drag_over_a_restoring_window_starts_no_gesture() {
+        let (mut world, _, files) = parked_world();
+        world.intent(Intent::FocusWorkspace("files".into()));
+        park::update(&mut world.state);
+        assert!(world.state.parking.restores.contains_key(&files));
+        world.state.drag.button_held = Some(true);
+        geometry(&mut world, files, Rect::new(400.0, 300.0, 800.0, 600.0));
+        assert!(world.state.drag.gesture.is_none());
+    }
+
+    #[test]
+    fn parking_never_writes_ratios_floating_or_pinned() {
+        let (mut world, _, files) = dialog_world();
+        let ratios: Vec<_> = world.state.workspaces.iter().map(|ws| ws.ratios.clone()).collect();
+        let desired = world.state.windows[&files].desired;
+        let pinned = world.state.frames.pinned.clone();
+        activate_for_dialog(&mut world, files);
+        park::update(&mut world.state);
+        world.intent(Intent::FocusWorkspace("files".into()));
+        park::update(&mut world.state);
+        let after: Vec<_> = world.state.workspaces.iter().map(|ws| ws.ratios.clone()).collect();
+        assert_eq!(after, ratios);
+        assert_eq!(world.state.windows[&files].desired.floating, desired.floating);
+        assert_eq!(world.state.frames.pinned, pinned);
+    }
+
+    #[test]
+    fn restore_echoes_are_absorbed_and_the_next_reveal_write_is_ordinary() {
+        let (mut world, _, files) = parked_world();
+        world.intent(Intent::FocusWorkspace("files".into()));
+        park::update(&mut world.state);
+        let echo = Rect::new(1919.0, 1079.0, 800.0, 600.0);
+        geometry(&mut world, files, echo);
+        assert_eq!(world.state.diagnostics.park_echoes_ignored, 1);
+        // Part 02 settles the restore; the planner's frames are ordinary again.
+        park::restore_settled(&mut world.state, files);
+        let planned = Rect::new(0.0, 25.0, 1920.0, 1055.0);
+        geometry(&mut world, files, planned);
+        assert_eq!(world.state.diagnostics.park_echoes_ignored, 1);
+        assert_eq!(world.state.windows[&files].observed.frame, Some(planned));
+        let record = world.state.frames.records.get(&files);
+        assert!(record.is_none_or(|r| r.user_span.is_none()), "{record:?}");
+    }
+}
+
+// ------------------------------------- forced-visible parking writes (part 02)
+
+mod park_writes {
+    use stache_macos::windows::NotIssuedReason;
+
+    use super::*;
+    use crate::workspaces::ForcedTrigger;
+
+    /// Every frame write of `effects` with whether it animates.
+    fn frame_writes(effects: &[Effect]) -> Vec<(WindowInstance, u64, Rect, bool)> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::WriteFrame {
+                    window,
+                    plan_sequence,
+                    target,
+                    animate,
+                    ..
+                } => Some((*window, *plan_sequence, *target, *animate)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn refuse(world: &mut World, window: WindowInstance, plan: u64) -> Vec<Effect> {
+        let stamp = world.feed.stamp;
+        let revision = world.state.config_revision;
+        world.send(Input::Completion {
+            stamp,
+            result: CompletionResult::Frame {
+                window,
+                plan_sequence: plan,
+                revision,
+                outcome: WindowActionOutcome::NotIssued(NotIssuedReason::Cancelled),
+            },
+        })
+    }
+
+    /// The browser's dialog is up; its two windows on hidden `files` are
+    /// parked by one step (the dialog's transition).
+    fn parked() -> (World, WindowInstance, WindowInstance, Vec<Effect>) {
+        let (mut world, _, files) = dialog_world();
+        let second = world.add(2, 2, "second", 100.0);
+        activate_for_dialog(&mut world, files);
+        let (fx, changes) = world.state.park_step();
+        assert_eq!(changes.parked, vec![files, second]);
+        (world, files, second, fx)
+    }
+
+    #[test]
+    fn each_parked_window_gets_one_direct_write_outside_the_planner() {
+        let (world, files, second, fx) = parked();
+        let writes = frame_writes(&fx);
+        assert_eq!(writes.len(), 2, "one park write per window, none for the dialog");
+        for (window, plan, target, animate) in writes {
+            assert!(window == files || window == second);
+            assert!(!animate, "a park write is never animated");
+            let record = &world.state.parking.records[&window];
+            assert_eq!(target, record.park);
+            let attempt = record.attempt.as_ref().expect("its own attempt");
+            assert!(attempt.corrective && !attempt.animated && attempt.in_flight());
+            assert_eq!(attempt.plan_sequence, plan);
+            assert!(
+                world.state.frames.records.get(&window).is_none_or(|r| r.attempt.is_none()),
+                "never `records.attempt`"
+            );
+        }
+        assert_eq!(world.state.diagnostics.parks, 2);
+        assert_eq!(
+            world.state.parking.triggers.get(&files.application()),
+            Some(&ForcedTrigger::UnmanagedFront)
+        );
+    }
+
+    #[test]
+    fn a_park_in_flight_is_not_written_twice() {
+        let (mut world, _, files) = dialog_world();
+        activate_for_dialog(&mut world, files);
+        let (fx, _) = world.state.park_step();
+        assert_eq!(frame_writes(&fx).len(), 1);
+        // A second step issues nothing more for a write in flight.
+        let (fx, _) = world.state.park_step();
+        assert!(frame_writes(&fx).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_parked_without_frame_authority() {
+        let (mut world, _, files) = dialog_world();
+        activate_for_dialog(&mut world, files);
+        world.send(Input::FrameWrites(false));
+        let (fx, changes) = world.state.park_step();
+        assert!(fx.is_empty() && changes.parked.is_empty());
+        assert!(world.state.parking.records.is_empty());
+    }
+
+    #[test]
+    fn a_landed_park_reads_parked_and_counts_nothing_failed() {
+        let (mut world, files, _, fx) = parked();
+        let (_, plan, target, _) = frame_writes(&fx)[0];
+        let more = world.ack(files, plan, target);
+        assert!(frame_writes(&more).is_empty());
+        let record = &world.state.parking.records[&files];
+        assert!(record.failed.is_none() && !record.retried);
+        assert!(!record.attempt.as_ref().expect("attempt").in_flight());
+        assert_eq!(world.state.diagnostics.park_failures, 0);
+        assert_eq!(world.state.diagnostics.park_clamped, 0);
+    }
+
+    #[test]
+    fn a_rejected_park_is_retried_once_then_failed_and_the_others_stay_parked() {
+        let (mut world, files, second, fx) = parked();
+        let plan = frame_writes(&fx).iter().find(|w| w.0 == files).expect("write").1;
+        // Rejected: one retry in the same transition.
+        let retry = frame_writes(&refuse(&mut world, files, plan));
+        assert_eq!(retry.len(), 1, "{retry:?}");
+        assert_eq!(retry[0].0, files);
+        assert!(world.state.parking.records[&files].retried);
+        // Rejected again: failed with the reason, no more writes.
+        let more = refuse(&mut world, files, retry[0].1);
+        assert!(frame_writes(&more).is_empty());
+        let failed = world.state.parking.records[&files].failed.clone().expect("failed");
+        assert!(failed.contains("Cancelled"), "{failed}");
+        assert_eq!(world.state.diagnostics.park_failures, 1);
+        // The other window is untouched, and no step re-issues the failed one.
+        let other = &world.state.parking.records[&second];
+        assert!(
+            other.failed.is_none() && other.attempt.as_ref().is_some_and(FrameAttempt::in_flight)
+        );
+        let (fx, _) = world.state.park_step();
+        assert!(frame_writes(&fx).is_empty());
+        // No hide while the mark holds: the browser is not even wanted hidden
+        // through rehide yet.
+        let browser = world.requirement().app(files.application()).cloned().expect("browser");
+        assert!(!browser.rehide, "{browser:?}");
+    }
+
+    #[test]
+    fn a_clamped_readback_counts_and_is_retried() {
+        let (mut world, files, _, fx) = parked();
+        let plan = frame_writes(&fx).iter().find(|w| w.0 == files).expect("write").1;
+        // macOS kept the window well on screen.
+        let retry = frame_writes(&world.ack(files, plan, Rect::new(1700.0, 900.0, 800.0, 600.0)));
+        assert_eq!(world.state.diagnostics.park_clamped, 1);
+        assert_eq!(retry.len(), 1, "{retry:?}");
+    }
+
+    #[test]
+    fn the_mark_ending_with_parked_windows_asks_for_the_rehide() {
+        let (mut world, files, _, _) = parked();
+        let term = world.state.windows.keys().copied().find(|t| t.application() == app(3));
+        world.send(Input::Activated(term.expect("terminal").application()));
+        assert_eq!(world.state.pending_focus.unmanaged, None);
+        let browser = world.requirement().app(files.application()).cloned().expect("browser");
+        assert!(browser.rehide && browser.hide_wanted, "{browser:?}");
+        // Still parked: the restore follows the hide.
+        let (fx, changes) = world.state.park_step();
+        assert!(changes.released.is_empty() && frame_writes(&fx).is_empty());
+    }
+
+    #[test]
+    fn a_restore_after_a_hide_goes_out_only_once_the_hide_is_confirmed() {
+        let (mut world, files, second, _) = parked();
+        // Our hide is in flight: the runtime already owns the application.
+        world.state.set_owned_hidden([files.application()].into());
+        let (fx, changes) = world.state.park_step();
+        assert_eq!(changes.released.len(), 2);
+        assert!(
+            frame_writes(&fx).is_empty(),
+            "nothing at a visible position while it shows"
+        );
+        assert!(world.requirement().app(files.application()).expect("browser").restore_pending);
+        // The hidden observation confirms it: the restores go out.
+        world.send(Input::Lifecycle {
+            kind: LifecycleKind::Hidden,
+            info: info(2, "com.browser", "Browser"),
+        });
+        let (fx, _) = world.state.park_step();
+        let writes = frame_writes(&fx);
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        for (window, plan, target, animate) in writes {
+            assert!(!animate);
+            assert_eq!(target, world.state.parking.restores[&window].home);
+            world.ack(window, plan, target);
+        }
+        assert!(!world.requirement().app(files.application()).expect("browser").restore_pending);
+        assert_eq!(world.state.diagnostics.restores, 2);
+        world.state.restore_settled(files);
+        world.state.restore_settled(second);
+        assert!(world.state.parking.restores.is_empty());
+    }
+
+    #[test]
+    fn a_reveal_restores_to_home_and_a_superseded_restore_has_landed() {
+        let (mut world, files, _, fx) = parked();
+        let plan = frame_writes(&fx).iter().find(|w| w.0 == files).expect("write").1;
+        world.ack(files, plan, world.state.parking.records[&files].park);
+        let home = world.state.parking.records[&files].home;
+        world.intent(Intent::FocusWorkspace("files".into()));
+        let (fx, _) = world.state.park_step();
+        let restore = frame_writes(&fx).into_iter().find(|w| w.0 == files).expect("restore");
+        assert_eq!(restore.2, home, "a restore writes `home`");
+        assert!(!restore.3);
+        // The planner's reveal write superseded it before it was sent.
+        let stamp = world.feed.stamp;
+        let revision = world.state.config_revision;
+        world.send(Input::Completion {
+            stamp,
+            result: CompletionResult::Frame {
+                window: files,
+                plan_sequence: restore.1,
+                revision,
+                outcome: WindowActionOutcome::NotIssued(NotIssuedReason::Superseded),
+            },
+        });
+        let record = &world.state.parking.restores[&files];
+        assert!(record.failed.is_none() && !record.unacknowledged(), "{record:?}");
+    }
+
+    #[test]
+    fn status_lists_the_parked_application_and_its_counters() {
+        let (world, files, _, _) = parked();
+        let snapshot = world.state.snapshot();
+        assert_eq!(snapshot.parking.len(), 1);
+        assert_eq!(snapshot.parking[0].application, files.application());
+        assert_eq!(snapshot.parking[0].windows, 2);
+        let status = crate::status::parking_status(&snapshot);
+        assert_eq!(status.active[0].name, "Browser");
+        assert_eq!(status.active[0].trigger, "unmanagedFront");
+        assert_eq!(status.parks, 2);
+    }
+}
+
+// ------------------------- forced-visible parking: lifecycle and displays (03)
+
+mod park_lifecycle {
+    use stache_macos::applications::DisplayRect;
+
+    use super::*;
+
+    fn frame_writes(effects: &[Effect]) -> Vec<(WindowInstance, u64, Rect)> { writes(effects) }
+
+    /// Adds an enumerated (pre-existing) window of application `n` at `frame`.
+    fn add_at(world: &mut World, n: u64, serial: u64, frame: Rect) -> WindowInstance {
+        let token = world.feed.token(n, serial);
+        let mut snap = snapshot(token, "w", u32::try_from(n * 100 + serial).unwrap_or(1));
+        snap.frame = frame_read(frame.x, frame.y, frame.width, frame.height);
+        let input = world.feed.input(WindowEventKind::Snapshot {
+            snapshot: snap,
+            origin: SnapshotOrigin::Enumeration,
+        });
+        world.send(input);
+        token
+    }
+
+    /// Answers the relist a display change asks for: every tracked window is
+    /// listed again at its current frame and each application completes, so
+    /// the planner writes the relayout. Returns the effects.
+    fn relist_all(world: &mut World) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        // Refreshes go out a few at a time: answer each one in flight.
+        for _ in 0..8 {
+            let inflight: Vec<ApplicationId> =
+                world.state.reconcile.inflight.iter().copied().collect();
+            if inflight.is_empty() {
+                break;
+            }
+            for application in inflight {
+                let windows: Vec<(WindowInstance, Option<u32>, Option<Rect>)> = world
+                    .state
+                    .windows
+                    .values()
+                    .filter(|w| w.application == application)
+                    .map(|w| (w.token, w.cg_window_id, w.observed.frame))
+                    .collect();
+                for (token, cg, frame) in windows {
+                    let mut snap = snapshot(token, "w", cg.unwrap_or(1));
+                    if let Some(f) = frame {
+                        snap.frame = frame_read(f.x, f.y, f.width, f.height);
+                    }
+                    let input = world.feed.input(WindowEventKind::Snapshot {
+                        snapshot: snap,
+                        origin: SnapshotOrigin::Enumeration,
+                    });
+                    effects.extend(world.send(input));
+                }
+                let complete = world.feed.complete(application);
+                effects.extend(world.send(complete));
+            }
+        }
+        // The browser is settled: the planner may write its windows now.
+        let browser = app(2);
+        assert!(
+            world.state.unsettled_apps().is_some_and(|apps| !apps.contains(&browser)),
+            "{:?}",
+            world.state.unsettled_apps()
+        );
+        effects
+    }
+
+    /// Parks `files` (the dialog's transition) and acknowledges the park.
+    fn park_and_land(world: &mut World, files: WindowInstance) -> Rect {
+        activate_for_dialog(world, files);
+        let (fx, changes) = world.state.park_step();
+        assert_eq!(changes.parked, vec![files]);
+        let (_, plan, target) = frame_writes(&fx)[0];
+        world.ack(files, plan, target);
+        target
+    }
+
+    /// `term` visible on display 1; `files` hidden on display 2 (`side` is the
+    /// visible one there), with the browser window on it, parked.
+    fn parked_on_display_two() -> (World, WindowInstance, Rect) {
+        let mut world = World::new(
+            Some(serde_json::json!({"workspaces": [
+                {"name": "term", "screen": "main", "rules": [{"app_id": "com.term"}]},
+                {"name": "side", "screen": "secondary"},
+                {"name": "files", "screen": "secondary", "rules": [{"app_id": "com.browser"}]},
+            ]})),
+            true,
+        );
+        world.enable();
+        let term = world.add(3, 1, "shell", 0.0);
+        let files = world.add(2, 1, "browser", 1920.0);
+        world.focus(term);
+        world.send(Input::Activated(term.application()));
+        assert!(world.ws("side").visible && !world.ws("files").visible);
+        assert_eq!(world.ws("files").screen, d(2));
+        let park = park_and_land(&mut world, files);
+        assert!(park.x >= 3800.0, "parked at display 2's corner: {park:?}");
+        (world, files, park)
+    }
+
+    #[test]
+    fn unplugging_the_park_display_parks_again_on_a_connected_one_with_no_layout_write() {
+        let (mut world, files, _) = parked_on_display_two();
+        let mut effects = world.send(Input::Displays(Arc::new(crate::test_support::one_display())));
+        let target = world.state.frames.desired.get(&files).copied();
+        effects.extend(relist_all(&mut world));
+        assert!(
+            frame_writes(&effects).iter().all(|w| w.0 != files),
+            "no layout frame for a parked window: {effects:?}"
+        );
+        assert_eq!(world.ws("files").screen, d(1), "the workspace fell back to main");
+        // The same turn's parking step parks it again on the connected display.
+        let (fx, _) = world.state.park_step();
+        let repark: Vec<_> = frame_writes(&fx).into_iter().filter(|w| w.0 == files).collect();
+        assert_eq!(repark.len(), 1, "{fx:?}");
+        let record = &world.state.parking.records[&files];
+        assert_eq!(repark[0].2, record.park);
+        assert!(
+            record.park.x >= 1900.0 && record.park.x < 1920.0 && record.park.y >= 1000.0,
+            "display 1's corner, never the gone display: {:?}",
+            record.park
+        );
+        // `home` is the relayout's target for the window.
+        assert_eq!(Some(record.home), target);
+        assert!(
+            record.home.x < 1920.0,
+            "home is on the connected display: {:?}",
+            record.home
+        );
+    }
+
+    #[test]
+    fn a_relayout_while_parked_writes_no_layout_frame_and_it_stays_parked() {
+        let (mut world, _, files) = dialog_world();
+        let before = park_and_land(&mut world, files);
+        let mut big = display(1, true, Some(60.0), 0.0);
+        big.frame = DisplayRect::new(0.0, 0.0, 2560.0, 1440.0);
+        big.visible_frame = DisplayRect::new(0.0, 0.0, 2560.0, 1415.0);
+        let mut effects = world.send(Input::Displays(Arc::new(DisplayLayout::new(vec![big]))));
+        let target = world.state.frames.desired.get(&files).copied();
+        assert!(target.is_some(), "the hidden workspace is relaid out");
+        // The relist the display change asks for settles; still no layout write.
+        effects.extend(relist_all(&mut world));
+        assert!(
+            frame_writes(&effects).iter().all(|w| w.0 != files),
+            "{effects:?}"
+        );
+        let (fx, changes) = world.state.park_step();
+        assert!(changes.released.is_empty(), "it stays parked");
+        let record = world.state.parking.records[&files].clone();
+        assert_ne!(record.park, before);
+        assert!(
+            record.park.x >= 2550.0 && record.park.y >= 1400.0,
+            "{:?}",
+            record.park
+        );
+        assert_eq!(frame_writes(&fx), vec![(
+            files,
+            frame_writes(&fx)[0].1,
+            record.park
+        )]);
+        assert_eq!(Some(record.home), target);
+        // A later plan never writes the layout to it either.
+        let effects = world.send(Input::Relayout);
+        assert!(
+            frame_writes(&effects).iter().all(|w| w.0 != files),
+            "{effects:?}"
+        );
+        assert!(world.state.parking.records.contains_key(&files));
+    }
+
+    #[test]
+    fn stop_releases_every_parked_window_and_writes_home_at_once() {
+        let (mut world, _, files) = dialog_world();
+        let second = world.add(2, 2, "second", 100.0);
+        activate_for_dialog(&mut world, files);
+        let (fx, _) = world.state.park_step();
+        for (window, plan, target) in frame_writes(&fx) {
+            world.ack(window, plan, target);
+        }
+        let homes: BTreeMap<_, _> =
+            world.state.parking.records.iter().map(|(t, r)| (*t, r.home)).collect();
+        assert_eq!(homes.len(), 2);
+        world.send(Input::StopParking(crate::actor::StopAck::new()));
+        let (fx, changes) = world.state.park_step();
+        assert_eq!(changes.released, vec![
+            (files, ReleaseCause::Stopped),
+            (second, ReleaseCause::Stopped),
+        ]);
+        let restores = frame_writes(&fx);
+        assert_eq!(restores.len(), 2, "{restores:?}");
+        for (window, _, target) in &restores {
+            assert_eq!(*target, homes[window], "a stop writes `home`");
+        }
+        assert_eq!(world.state.restoring_windows(), vec![files, second]);
+        // Nothing is parked again while stopping, though the dialog is still up.
+        let (fx, changes) = world.state.park_step();
+        assert!(changes.parked.is_empty() && frame_writes(&fx).is_empty());
+        assert!(world.state.parking.records.is_empty());
+    }
+
+    #[test]
+    fn stop_sends_a_restore_still_waiting_for_the_hide_confirmation() {
+        let (mut world, _, files) = dialog_world();
+        let home = park_and_land(&mut world, files);
+        let home = {
+            let _ = home;
+            world.state.parking.records[&files].home
+        };
+        // Our hide is in flight: the restore waits for its confirmation.
+        world.state.set_owned_hidden([files.application()].into());
+        let (fx, changes) = world.state.park_step();
+        assert_eq!(changes.released, vec![(files, ReleaseCause::Hidden)]);
+        assert!(frame_writes(&fx).is_empty());
+        world.send(Input::StopParking(crate::actor::StopAck::new()));
+        let (fx, _) = world.state.park_step();
+        assert_eq!(
+            frame_writes(&fx).iter().map(|w| (w.0, w.2)).collect::<Vec<_>>(),
+            vec![(files, home)]
+        );
+    }
+
+    /// The park corner of a 800 x 600 window on the one 1920 x 1080 display.
+    const CORNER: Rect = Rect::new(1919.0, 1079.0, 800.0, 600.0);
+
+    #[test]
+    fn a_stranded_tiled_window_on_start_is_planned_normally() {
+        let mut world = World::new(
+            Some(serde_json::json!({"workspaces": [{"name": "term", "screen": "main"}]})),
+            false,
+        );
+        let stranded = add_at(&mut world, 3, 1, CORNER);
+        assert!(crate::parking::stranded(&CORNER, &world.state.layout));
+        let effects = world.enable();
+        let slot = world.state.frames.desired[&stranded];
+        assert!(slot.x < 1920.0 && slot.y < 1080.0, "{slot:?}");
+        assert!(
+            frame_writes(&effects).iter().any(|w| w.0 == stranded && w.2 == slot),
+            "{effects:?}"
+        );
+        assert!(world.state.frames.pinned.is_empty());
+    }
+
+    #[test]
+    fn a_stranded_floating_window_is_positioned_once_on_reveal() {
+        let mut world = World::new(
+            Some(serde_json::json!({"workspaces": [
+                {"name": "term", "screen": "main", "rules": [{"app_id": "com.term"}]},
+                {"name": "files", "screen": "main", "layout": "floating",
+                 "rules": [{"app_id": "com.browser"}]},
+            ]})),
+            false,
+        );
+        let term = add_at(&mut world, 3, 1, Rect::new(10.0, 10.0, 800.0, 600.0));
+        let stranded = add_at(&mut world, 2, 1, CORNER);
+        let effects = world.enable();
+        world.focus(term);
+        assert!(!world.ws("files").visible);
+        assert!(
+            frame_writes(&effects).iter().all(|w| w.0 != stranded),
+            "hidden: untouched"
+        );
+        assert!(world.state.frames.pinned.is_empty());
+        let usable = world.area(1);
+        let want = center_frame(&CORNER, &usable).expect("center");
+        let effects = world.intent(Intent::FocusWorkspace("files".into()));
+        let [(window, plan, target)] = frame_writes(&effects)[..] else {
+            panic!("one positioning write, got {effects:?}");
+        };
+        assert_eq!((window, target), (stranded, want));
+        world.ack(window, plan, want);
+        // Once: back to the corner (a relaunch while parked), another reveal
+        // does not position it again.
+        world.intent(Intent::FocusWorkspace("term".into()));
+        let stamp = world.feed.stamp;
+        world.send(Input::Completion {
+            stamp,
+            result: CompletionResult::Geometry(stranded, CORNER),
+        });
+        let effects = world.intent(Intent::FocusWorkspace("files".into()));
+        assert!(
+            frame_writes(&effects).iter().all(|w| w.0 != stranded),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_floating_window_on_screen_is_never_stranded() {
+        let layout = crate::test_support::one_display();
+        assert!(!crate::parking::stranded(
+            &Rect::new(10.0, 10.0, 800.0, 600.0),
+            &layout
+        ));
+        // Off screen, but nowhere near a corner of the display.
+        assert!(!crate::parking::stranded(
+            &Rect::new(600.0, 1079.0, 800.0, 600.0),
+            &layout
+        ));
+        // Clamped back a little by macOS: still at the corner.
+        assert!(crate::parking::stranded(
+            &Rect::new(1890.0, 1060.0, 800.0, 600.0),
+            &layout
+        ));
+        // The live clamp: a 1-point column with 52 points of the title bar
+        // kept on screen vertically.
+        assert!(crate::parking::stranded(
+            &Rect::new(1919.0, 1080.0 - 52.0, 800.0, 600.0),
+            &layout
+        ));
+    }
+}

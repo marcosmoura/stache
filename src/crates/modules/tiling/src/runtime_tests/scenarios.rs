@@ -4072,3 +4072,547 @@ fn each_display_uses_its_own_master_position_and_ratio() {
         assert!((frame.width - 960.0).abs() < 1.0, "global 50 %: {frame:?}");
     }
 }
+
+// ----------------------------------- forced-visible parking (2026-11-28, part 02)
+
+mod parking {
+    use stache_macos::windows::NotIssuedReason;
+
+    use super::*;
+    use crate::actor::{ACTIVATION_GRACE, FRAME_PLAN_DEADLINE};
+    use crate::intent::FocusTarget;
+    use crate::visibility::FocusStep;
+
+    /// The park corner of the one 1920 x 1080 display.
+    fn parked_at(target: Rect) -> bool { target.x >= 1900.0 && target.y >= 1000.0 }
+
+    impl Desktop {
+        fn whatsapp(&self) -> WindowInstance {
+            self.snap()
+                .windows
+                .iter()
+                .find(|window| window.application == self.ids[WHATSAPP])
+                .map(|window| window.token)
+                .expect("a WhatsApp window")
+        }
+
+        /// `WhatsApp` (hidden with `communication`) comes forward for a window
+        /// Tiling does not track, as macOS does for a confirmation dialog: it
+        /// activates the application and unhides it.
+        fn whatsapp_dialog(&mut self) -> WindowInstance {
+            let dialog = self.token(WHATSAPP, 900);
+            self.rig.backend.script_focused(self.ids[WHATSAPP], dialog);
+            self.frontmost = WHATSAPP;
+            self.submit(Input::Activated(self.ids[WHATSAPP]));
+            self.shown[WHATSAPP] = true;
+            self.notify(WHATSAPP, LifecycleKind::Unhidden);
+            self.settle();
+            dialog
+        }
+
+        fn requests_of(&self, app: usize, operation: VisibilityOperation) -> usize {
+            self.native
+                .backend
+                .visibility_requests()
+                .iter()
+                .filter(|(key, op)| *key == self.keys[app] && *op == operation)
+                .count()
+        }
+
+        fn parks(&self) -> u64 { self.snap().diagnostics.parks }
+
+        fn frame_of(&self, window: WindowInstance) -> Rect {
+            let snap = self.snap();
+            snap.window(window).and_then(|w| w.observed.frame).expect("a frame")
+        }
+    }
+
+    fn whatsapp_hidden(delivery: Delivery) -> (Desktop, WindowInstance) {
+        let mut desk = Desktop::boot_with(delivery, GHOSTTY, false, true);
+        desk.release_late();
+        assert_eq!(desk.visible_workspace(), "terminal");
+        assert!(!desk.shown[WHATSAPP], "WhatsApp starts hidden");
+        let whatsapp = desk.whatsapp();
+        (desk, whatsapp)
+    }
+
+    #[test]
+    fn a_dialog_parks_the_hidden_workspace_window_in_its_transition() {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+        let home = desk.frame_of(whatsapp);
+        let since = desk.mark();
+        let dialog = desk.whatsapp_dialog();
+        assert_eq!(desk.visible_workspace(), "terminal", "the dialog never switches");
+        let writes = desk.writes_since(since);
+        let parks: Vec<_> = writes.iter().filter(|w| w.window == whatsapp).collect();
+        assert_eq!(parks.len(), 1, "one park write: {writes:?}");
+        assert!(parked_at(parks[0].target), "{parks:?}");
+        assert!(!parks[0].animate, "never animated, even with animations on");
+        assert!(
+            writes.iter().all(|w| w.window != dialog),
+            "the dialog is never touched"
+        );
+        let snap = desk.snap();
+        assert_eq!(snap.parking.len(), 1);
+        assert_eq!(
+            snap.parking[0].trigger,
+            Some(crate::ForcedTrigger::UnmanagedFront)
+        );
+        assert!(parked_at(desk.frame_of(whatsapp)));
+        assert_ne!(home, desk.frame_of(whatsapp));
+    }
+
+    #[test]
+    fn a_plain_switch_and_cmd_tab_issue_no_parks() {
+        for delivery in [Delivery::Late, Delivery::Immediate] {
+            let (mut desk, _) = whatsapp_hidden(delivery);
+            // A switch, including the hide's confirmation wait (`Late`).
+            desk.focus_workspace("music");
+            desk.rig.clock.advance(ACTIVATION_GRACE * 2);
+            desk.rig.pump();
+            assert_eq!(desk.parks(), 0, "{delivery:?}: a switch never parks");
+            // Cmd-Tab to a hidden application switches as today.
+            desk.cmd_tab(WHATSAPP);
+            desk.rig.clock.advance(ACTIVATION_GRACE * 2);
+            desk.release_late();
+            assert_eq!(desk.visible_workspace(), "communication", "{delivery:?}");
+            assert_eq!(desk.parks(), 0, "{delivery:?}: an activation never parks");
+            assert!(desk.snap().parking.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_application_shown_without_activation_parks_after_the_grace() {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+        let since = desk.mark();
+        // `open -g`: shown, never activated.
+        desk.shown[WHATSAPP] = true;
+        desk.notify(WHATSAPP, LifecycleKind::Unhidden);
+        desk.settle();
+        assert_eq!(desk.parks(), 0, "an activation may still follow");
+        desk.rig.clock.advance(ACTIVATION_GRACE);
+        desk.rig.pump();
+        assert_eq!(desk.parks(), 1);
+        let writes = desk.writes_since(since);
+        assert!(
+            writes.iter().any(|w| w.window == whatsapp && parked_at(w.target)),
+            "{writes:?}"
+        );
+        assert_eq!(
+            desk.snap().parking[0].trigger,
+            Some(crate::ForcedTrigger::ShownOutside)
+        );
+        assert_eq!(desk.visible_workspace(), "terminal");
+    }
+
+    /// The same with an unresolved first read (`CannotComplete` under load):
+    /// no read is in flight while its re-read waits, and still nothing parks.
+    #[test]
+    fn an_unresolved_focus_read_of_the_active_application_parks_nothing_then_switches() {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+        desk.rig.backend.script_unfocused(desk.ids[WHATSAPP]);
+        desk.frontmost = WHATSAPP;
+        desk.submit(Input::Activated(desk.ids[WHATSAPP]));
+        desk.settle();
+        assert_eq!(desk.visible_workspace(), "terminal", "unresolved: no switch yet");
+        desk.shown[WHATSAPP] = true;
+        desk.notify(WHATSAPP, LifecycleKind::Unhidden);
+        desk.settle();
+        desk.rig.clock.advance(ACTIVATION_GRACE * 2);
+        desk.settle();
+        assert_eq!(desk.parks(), 0, "the re-read decides first");
+        desk.app_focuses(WHATSAPP, whatsapp);
+        desk.rig.clock.advance(crate::actor::FOCUS_REREAD_BACKOFF[0]);
+        wait_until("the re-read answered", || {
+            desk.settle();
+            desk.visible_workspace() == "communication"
+        });
+        assert_eq!(desk.parks(), 0, "an activation never parks");
+    }
+
+    /// Cmd-Tab where macOS reports the unhide a turn before the activation.
+    #[test]
+    fn an_unhide_reported_before_its_activation_parks_nothing() {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+        desk.app_focuses(WHATSAPP, whatsapp);
+        desk.shown[WHATSAPP] = true;
+        desk.notify(WHATSAPP, LifecycleKind::Unhidden);
+        desk.settle();
+        desk.rig.clock.advance(ACTIVATION_GRACE / 2);
+        desk.frontmost = WHATSAPP;
+        desk.submit(Input::Activated(desk.ids[WHATSAPP]));
+        desk.settle();
+        desk.rig.clock.advance(ACTIVATION_GRACE * 2);
+        desk.settle();
+        assert_eq!(desk.visible_workspace(), "communication");
+        assert_eq!(desk.parks(), 0);
+    }
+
+    /// A park write macOS never issued (`MembershipUnverified`, as under
+    /// load) is a failed attempt: retried once, then `failed`, and status
+    /// counts both writes.
+    #[test]
+    fn a_park_write_never_issued_is_retried_once_then_failed() {
+        let (mut desk, _) = whatsapp_hidden(Delivery::Immediate);
+        for _ in 0..2 {
+            desk.rig.backend.script_frame_for(
+                desk.ids[WHATSAPP],
+                stache_macos::windows::WindowActionOutcome::NotIssued(
+                    NotIssuedReason::MembershipUnverified(
+                        stache_macos::ax::AxError::CannotComplete,
+                    ),
+                ),
+            );
+        }
+        desk.shown[WHATSAPP] = true;
+        desk.notify(WHATSAPP, LifecycleKind::Unhidden);
+        desk.settle();
+        desk.rig.clock.advance(ACTIVATION_GRACE);
+        wait_until("the park failed after its retry", || {
+            desk.settle();
+            desk.snap().diagnostics.park_failures == 1
+        });
+        let status = crate::status::parking_status(&desk.snap());
+        assert_eq!((status.parks, status.failed), (2, 1), "{status:?}");
+        assert_eq!(status.active[0].trigger, "shownOutside");
+    }
+
+    /// The park writes are still unanswered when the workspace is revealed
+    /// (the record is released): their late `NotIssued` still counts.
+    #[test]
+    fn a_park_write_answered_after_its_release_still_counts() {
+        let (mut desk, _) = whatsapp_hidden(Delivery::Immediate);
+        let held = desk.rig.backend.hold_application(desk.ids[WHATSAPP]);
+        desk.rig.backend.script_frame_for(
+            desk.ids[WHATSAPP],
+            stache_macos::windows::WindowActionOutcome::NotIssued(
+                NotIssuedReason::MembershipUnverified(stache_macos::ax::AxError::CannotComplete),
+            ),
+        );
+        desk.shown[WHATSAPP] = true;
+        desk.notify(WHATSAPP, LifecycleKind::Unhidden);
+        desk.settle();
+        desk.rig.clock.advance(ACTIVATION_GRACE);
+        desk.settle();
+        assert!(
+            held.wait_entered(1, Duration::from_secs(10)),
+            "the park is in the backend"
+        );
+        assert_eq!(desk.parks(), 1);
+        desk.focus_workspace("communication");
+        held.release();
+        wait_until("the late park answer counted", || {
+            desk.settle();
+            desk.snap().diagnostics.park_failures == 1
+        });
+        let status = crate::status::parking_status(&desk.snap());
+        assert_eq!((status.parks, status.failed), (1, 1), "{status:?}");
+    }
+
+    #[test]
+    fn cancel_then_rehide_restores_home_only_after_the_hide_is_confirmed() {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Late);
+        let home = desk.frame_of(whatsapp);
+        desk.whatsapp_dialog();
+        let hides = desk.requests_of(WHATSAPP, VisibilityOperation::Hide);
+        // Cancel: the user is back on the terminal; the mark ends.
+        let since = desk.mark();
+        desk.frontmost = GHOSTTY;
+        desk.submit(Input::Activated(desk.ids[GHOSTTY]));
+        desk.settle();
+        assert_eq!(
+            desk.requests_of(WHATSAPP, VisibilityOperation::Hide),
+            hides + 1,
+            "the suppression is dropped and WhatsApp is hidden again"
+        );
+        assert!(
+            desk.writes_since(since).iter().all(|w| w.window != whatsapp),
+            "no frame at a visible position while WhatsApp is visible"
+        );
+        // The hide is confirmed: the restore goes out while it is hidden.
+        desk.release_late();
+        let writes = desk.writes_since(since);
+        let restores: Vec<_> = writes.iter().filter(|w| w.window == whatsapp).collect();
+        assert_eq!(restores.len(), 1, "{writes:?}");
+        assert_eq!(restores[0].target, home, "a floating window restores to `home`");
+        assert!(!restores[0].animate);
+        assert!(desk.snap().parking.is_empty());
+    }
+
+    /// The dialog parked `WhatsApp`, the user went back to the terminal and
+    /// `WhatsApp` is hidden again with its restore write held.
+    fn restore_held(
+        make_hold: impl FnOnce(&Desktop) -> Arc<crate::backend::SendHold>,
+    ) -> (Desktop, WindowInstance, Arc<crate::backend::SendHold>) {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+        desk.whatsapp_dialog();
+        let hold = make_hold(&desk);
+        desk.frontmost = GHOSTTY;
+        desk.submit(Input::Activated(desk.ids[GHOSTTY]));
+        desk.settle();
+        assert!(!desk.shown[WHATSAPP], "hidden again");
+        assert!(
+            hold.wait_entered(1, Duration::from_secs(10)),
+            "the restore is in the backend"
+        );
+        (desk, whatsapp, hold)
+    }
+
+    /// The switch's unhide (the workspace focus) and the ledger's both wait;
+    /// the focus runs inline here, so it is the one that unhides.
+    #[test]
+    fn a_switch_unhides_only_after_the_restore_is_acknowledged() {
+        let (mut desk, whatsapp, held) =
+            restore_held(|desk| desk.rig.backend.hold_application(desk.ids[WHATSAPP]));
+        let unhides = desk.requests_of(WHATSAPP, VisibilityOperation::Unhide);
+        let release = {
+            let held = Arc::clone(&held);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                held.release();
+            })
+        };
+        desk.focus_workspace("communication");
+        release.join().expect("release");
+        assert_eq!(desk.visible_workspace(), "communication");
+        assert_eq!(
+            desk.requests_of(WHATSAPP, VisibilityOperation::Unhide),
+            unhides + 1
+        );
+        let report = desk.vis.focus_reports().last().cloned().expect("a focus ran");
+        assert_eq!(
+            report.steps[0],
+            FocusStep::RestoreWait(true),
+            "the unhide went out after the acknowledgement: {report:?}"
+        );
+        assert!(matches!(report.steps[1], FocusStep::Unhide(_)), "{report:?}");
+        let sent = desk.rig.backend.sent_frames();
+        assert!(sent.iter().any(|frame| frame.window == whatsapp), "{sent:?}");
+    }
+
+    #[test]
+    fn a_held_restore_holds_the_switch_s_unhide_until_the_frame_plan_deadline() {
+        let (mut desk, _, held) =
+            restore_held(|desk| desk.rig.backend.hold_application(desk.ids[WHATSAPP]));
+        let unhides = desk.requests_of(WHATSAPP, VisibilityOperation::Unhide);
+        let started = std::time::Instant::now();
+        desk.focus_workspace("communication");
+        assert!(started.elapsed() >= FRAME_PLAN_DEADLINE.saturating_sub(Duration::from_millis(50)));
+        assert_eq!(
+            desk.requests_of(WHATSAPP, VisibilityOperation::Unhide),
+            unhides + 1,
+            "bounded by FRAME_PLAN_DEADLINE"
+        );
+        let report = desk.vis.focus_reports().last().cloned().expect("a focus ran");
+        assert_eq!(report.steps[0], FocusStep::RestoreWait(false), "{report:?}");
+        held.release();
+    }
+
+    #[test]
+    fn a_focus_intent_s_unhide_waits_for_the_restore() {
+        let (mut desk, whatsapp, held) =
+            restore_held(|desk| desk.rig.backend.hold_application(desk.ids[WHATSAPP]));
+        // Acknowledged while the focus waits: it unhides right after.
+        let release = {
+            let held = Arc::clone(&held);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                held.release();
+            })
+        };
+        let started = std::time::Instant::now();
+        desk.submit(Input::Intent(Intent::FocusWindow(FocusTarget::Window(whatsapp))));
+        desk.settle();
+        release.join().expect("release");
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "the focus waited"
+        );
+        let report = desk.vis.focus_reports().last().cloned().expect("a focus ran");
+        assert_eq!(report.steps[0], FocusStep::RestoreWait(true), "{report:?}");
+        assert!(matches!(report.steps[1], FocusStep::Unhide(_)), "{report:?}");
+    }
+
+    #[test]
+    fn a_focus_intent_s_unhide_waits_at_most_the_frame_plan_deadline() {
+        let (mut desk, whatsapp, held) =
+            restore_held(|desk| desk.rig.backend.hold_application(desk.ids[WHATSAPP]));
+        let started = std::time::Instant::now();
+        desk.submit(Input::Intent(Intent::FocusWindow(FocusTarget::Window(whatsapp))));
+        desk.settle();
+        assert!(started.elapsed() >= FRAME_PLAN_DEADLINE.saturating_sub(Duration::from_millis(50)));
+        let report = desk.vis.focus_reports().last().cloned().expect("a focus ran");
+        assert_eq!(report.steps[0], FocusStep::RestoreWait(false), "{report:?}");
+        assert!(matches!(report.steps[1], FocusStep::Unhide(_)), "{report:?}");
+        held.release();
+    }
+
+    #[test]
+    fn a_reveal_while_forced_visible_restores_first_and_never_animates() {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+        let home = desk.frame_of(whatsapp);
+        desk.whatsapp_dialog();
+        let since = desk.mark();
+        desk.focus_workspace("communication");
+        let writes = desk.writes_since(since);
+        assert_eq!(
+            writes.first().map(|w| w.window),
+            Some(whatsapp),
+            "first: {writes:?}"
+        );
+        assert_eq!(writes[0].target, home);
+        assert!(
+            writes.iter().filter(|w| w.window == whatsapp).all(|w| !w.animate),
+            "no animation for a restored window, even with animations on: {writes:?}"
+        );
+        assert_eq!(desk.frame_of(whatsapp), home);
+    }
+
+    #[test]
+    fn an_external_cmd_h_during_a_restore_keeps_the_restore() {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+        let home = desk.frame_of(whatsapp);
+        desk.whatsapp_dialog();
+        let held = desk.rig.backend.hold_application(desk.ids[WHATSAPP]);
+        desk.focus_workspace("communication");
+        assert!(
+            held.wait_entered(1, Duration::from_secs(10)),
+            "the restore is in the backend"
+        );
+        // The user hides WhatsApp with Cmd-H meanwhile.
+        desk.shown[WHATSAPP] = false;
+        desk.notify(WHATSAPP, LifecycleKind::Hidden);
+        desk.settle();
+        held.release();
+        wait_until("the restore landed", || {
+            desk.settle();
+            desk.rig
+                .backend
+                .written_frames()
+                .iter()
+                .any(|(w, f)| *w == whatsapp && *f == home)
+        });
+    }
+
+    #[test]
+    fn a_rejected_park_is_retried_once_then_waits_for_the_mark_to_end_to_hide() {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+        for _ in 0..2 {
+            desk.rig.backend.script_frame_for(
+                desk.ids[WHATSAPP],
+                stache_macos::windows::WindowActionOutcome::NotIssued(NotIssuedReason::Cancelled),
+            );
+        }
+        let hides = desk.requests_of(WHATSAPP, VisibilityOperation::Hide);
+        desk.whatsapp_dialog();
+        wait_until("the park failed after its retry", || {
+            desk.settle();
+            desk.snap().diagnostics.park_failures == 1
+        });
+        assert_eq!(desk.parks(), 2, "one write and one retry");
+        assert_eq!(
+            desk.requests_of(WHATSAPP, VisibilityOperation::Hide),
+            hides,
+            "no hide while the mark holds"
+        );
+        let status = crate::status::parking_status(&desk.snap());
+        assert_eq!(status.failed, 1);
+        assert_eq!(status.active[0].windows, 1);
+        // The mark ends: hidden through rehide.
+        desk.frontmost = GHOSTTY;
+        desk.submit(Input::Activated(desk.ids[GHOSTTY]));
+        desk.settle();
+        assert_eq!(desk.requests_of(WHATSAPP, VisibilityOperation::Hide), hides + 1);
+        let _ = whatsapp;
+    }
+
+    // ------------------------------------------- stop (2026-11-28, part 03)
+
+    /// Runs the runtime's stop restore (`TrackingRuntime::restore_parked`'s
+    /// body) on another thread while this one turns the actor, as the actor
+    /// thread would. Returns its result and how long it took.
+    fn stop_restore(desk: &mut Desktop, budget: Duration) -> (Result<usize, String>, Duration) {
+        let ingress = Arc::clone(&desk.rig.ingress);
+        let frames = Arc::clone(&desk.rig.frames);
+        let started = std::time::Instant::now();
+        let stop = std::thread::spawn(move || {
+            crate::actor::restore_parked_before_seal(&ingress, &frames, budget)
+        });
+        while !stop.is_finished() {
+            desk.rig.pump();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (stop.join().expect("stop"), started.elapsed())
+    }
+
+    #[test]
+    fn stop_with_parked_windows_writes_home_before_the_seal() {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+        let home = desk.frame_of(whatsapp);
+        desk.whatsapp_dialog();
+        assert!(parked_at(desk.frame_of(whatsapp)));
+        let since = desk.mark();
+        let (result, _) = stop_restore(&mut desk, Duration::from_secs(2));
+        assert_eq!(result, Ok(1), "one restore, answered");
+        // Its write reached the window before the seal.
+        let writes = desk.writes_since(since);
+        let restores: Vec<_> = writes.iter().filter(|w| w.window == whatsapp).collect();
+        assert_eq!(restores.len(), 1, "{writes:?}");
+        assert_eq!(restores[0].target, home);
+        assert!(!restores[0].animate);
+        assert!(
+            desk.rig
+                .backend
+                .written_frames()
+                .iter()
+                .any(|(w, f)| *w == whatsapp && *f == home),
+            "written before the seal"
+        );
+        assert!(desk.snap().parking.is_empty());
+        // Then the seal: nothing parks again, nothing is written after it.
+        desk.rig.gate.seal();
+        let sealed = desk.rig.backend.written_frames().len();
+        desk.submit(Input::FrameWrites(false));
+        desk.rig.clock.advance(ACTIVATION_GRACE * 2);
+        desk.rig.pump();
+        assert_eq!(desk.rig.backend.written_frames().len(), sealed);
+        assert_eq!(desk.frame_of(whatsapp), home);
+    }
+
+    #[test]
+    fn a_held_stop_restore_ends_within_the_budget_with_a_note_and_nothing_after_the_seal() {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+        desk.whatsapp_dialog();
+        let held = desk.rig.backend.hold_application(desk.ids[WHATSAPP]);
+        let budget = Duration::from_millis(300);
+        let (result, took) = stop_restore(&mut desk, budget);
+        let note = result.expect_err("the held restore is a note");
+        assert!(note.contains("did not answer before the seal"), "{note}");
+        assert!(took < budget + Duration::from_millis(500), "bounded: {took:?}");
+        // The restore was sent before the seal; only its answer is held.
+        assert!(held.wait_entered(1, Duration::from_secs(10)));
+        let sent = desk.rig.backend.sent_frames();
+        assert!(sent.iter().any(|frame| frame.window == whatsapp), "{sent:?}");
+        // The seal comes next: nothing more is sent after it, even as the
+        // answer arrives and the actor turns again.
+        desk.rig.gate.seal();
+        held.release();
+        desk.submit(Input::FrameWrites(false));
+        desk.rig.clock.advance(ACTIVATION_GRACE * 2);
+        desk.rig.pump();
+        assert_eq!(
+            desk.rig.backend.sent_frames().len(),
+            sent.len(),
+            "no frame after the seal"
+        );
+    }
+
+    #[test]
+    fn a_stop_without_parked_windows_issues_nothing() {
+        let (mut desk, _) = whatsapp_hidden(Delivery::Immediate);
+        let since = desk.mark();
+        let (result, _) = stop_restore(&mut desk, Duration::from_secs(2));
+        assert_eq!(result, Ok(0));
+        assert!(desk.writes_since(since).is_empty());
+    }
+}

@@ -428,6 +428,7 @@ fn the_status_table_names_every_reason_nothing_happens() {
                 held_ms: 420,
             }),
         },
+        parking: crate::status::TilingParkingStatus::default(),
     };
     let table = render::status(&status, false);
     for expected in [
@@ -449,6 +450,65 @@ fn the_status_table_names_every_reason_nothing_happens() {
     ] {
         assert!(table.contains(expected), "{expected}\n{table}");
     }
+}
+
+fn parking_status() -> crate::status::TilingParkingStatus {
+    crate::status::TilingParkingStatus {
+        active: vec![crate::status::TilingParkedApp {
+            application: 412,
+            name: "Finder".to_owned(),
+            bundle_id: "com.apple.finder".to_owned(),
+            windows: 2,
+            trigger: "unmanagedFront".to_owned(),
+            since_ms: Some(1_840),
+        }],
+        parks: 3,
+        restores: 1,
+        failed: 1,
+        clamped: 1,
+        echoes_ignored: 6,
+    }
+}
+
+#[test]
+fn the_status_table_and_json_show_parking() {
+    let mut status: crate::dto::StatusDto = serde_json::from_value(serde_json::json!({
+        "phase": "complete", "healthy": true, "faults": [], "layoutActive": true,
+        "configRevision": 1, "planSequence": 1, "apps": 0, "trackedApps": 0, "windows": 0,
+        "suspendedWindows": 0, "failedApps": [], "truncatedApps": [], "unconfirmedApps": 0,
+        "inflightApps": 0, "noFrame": [], "hiddenApps": [], "lastIntent": null,
+        "trackedWindows": [], "excludedWindows": [], "frameAttempts": 0,
+        "enumerationFailures": 0
+    }))
+    .expect("an older answer without parking still reads");
+    assert_eq!(status.parking, crate::status::TilingParkingStatus::default());
+    assert!(
+        render::status(&status, false)
+            .contains("parking: parks 0, restores 0, failed 0, clamped 0, echoes ignored 0\n")
+    );
+    status.parking = parking_status();
+    let table = render::status(&status, false);
+    assert!(
+        table.contains(
+            "parked: Finder (com.apple.finder): 2 windows; unmanagedFront; since 1840 ms\n"
+        ),
+        "{table}"
+    );
+    assert!(
+        table.contains("parking: parks 3, restores 1, failed 1, clamped 1, echoes ignored 6\n"),
+        "{table}"
+    );
+    let json = serde_json::to_value(&status).expect("json");
+    assert_eq!(
+        json["parking"],
+        serde_json::json!({
+            "active": [{
+                "application": 412, "name": "Finder", "bundleId": "com.apple.finder",
+                "windows": 2, "trigger": "unmanagedFront", "sinceMs": 1840
+            }],
+            "parks": 3, "restores": 1, "failed": 1, "clamped": 1, "echoesIgnored": 6
+        })
+    );
 }
 
 #[test]

@@ -458,6 +458,23 @@ pub fn status(status: &StatusDto, ansi: bool) -> String {
             }
         );
     }
+    for parked in &status.parking.active {
+        let _ = writeln!(
+            out,
+            "parked: {} ({}): {} windows; {}; since {}",
+            printable(&parked.name),
+            printable(&parked.bundle_id),
+            parked.windows,
+            printable(&parked.trigger),
+            parked.since_ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms} ms"))
+        );
+    }
+    let parking = &status.parking;
+    let _ = writeln!(
+        out,
+        "parking: parks {}, restores {}, failed {}, clamped {}, echoes ignored {}",
+        parking.parks, parking.restores, parking.failed, parking.clamped, parking.echoes_ignored
+    );
     for window in &status.tracked_windows {
         let _ = writeln!(
             out,

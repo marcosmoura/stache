@@ -14,6 +14,7 @@ mod geometry;
 mod grid;
 mod layouts;
 mod minimum;
+mod parking;
 mod presets;
 mod rules;
 

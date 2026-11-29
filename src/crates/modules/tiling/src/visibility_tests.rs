@@ -50,6 +50,8 @@ pub fn entry(application: ApplicationId, needed: bool, externally_hidden: bool) 
         externally_hidden,
         host: false,
         rehide: false,
+        forced: None,
+        restore_pending: false,
     }
 }
 
@@ -103,6 +105,60 @@ fn a_hidden_wanted_application_is_hidden_once_then_owned_only_when_confirmed() {
         plan(&mut ledger, vec![entry(a, false, true)]).is_empty(),
         "already owned"
     );
+}
+
+/// Forced-visible parking (part 02): a revealed application whose parked
+/// windows' restores are not acknowledged is not unhidden, at most
+/// `FRAME_PLAN_DEADLINE`.
+#[test]
+fn a_pending_restore_holds_the_unhide_until_the_frame_plan_deadline() {
+    let (mut ledger, a) = (Ledger::default(), app(1));
+    ledger.seed(a, Ownership::Confirmed);
+    let pending = AppVisibility {
+        restore_pending: true,
+        ..entry(a, true, true)
+    };
+    let start = base();
+    assert!(plan_at(&mut ledger, vec![pending.clone()], start).is_empty());
+    assert_eq!(
+        ledger.next_deadline(start),
+        Some(start + crate::actor::FRAME_PLAN_DEADLINE),
+        "the actor wakes for the deadline"
+    );
+    let almost = start + crate::actor::FRAME_PLAN_DEADLINE.saturating_sub(Duration::from_millis(1));
+    assert!(plan_at(&mut ledger, vec![pending.clone()], almost).is_empty());
+    let due = start + crate::actor::FRAME_PLAN_DEADLINE;
+    assert_eq!(plan_at(&mut ledger, vec![pending], due), vec![Planned::Unhide(
+        a
+    )]);
+    // Acknowledged before the deadline: unhidden at once.
+    let (mut ledger, b) = (Ledger::default(), app(2));
+    ledger.seed(b, Ownership::Confirmed);
+    let held = AppVisibility {
+        restore_pending: true,
+        ..entry(b, true, true)
+    };
+    assert!(plan_at(&mut ledger, vec![held], start).is_empty());
+    assert_eq!(plan_at(&mut ledger, vec![entry(b, true, true)], start), vec![
+        Planned::Unhide(b)
+    ]);
+}
+
+/// Forced-visible parking (part 02): the rehide after the mark ends never
+/// re-requests an abandoned hide; only `rearm_abandoned` does.
+#[test]
+fn the_rehide_after_the_mark_never_re_requests_an_abandoned_hide() {
+    let (mut ledger, a) = (Ledger::default(), app(1));
+    ledger.seed_abandoned(a);
+    let rehide = AppVisibility {
+        rehide: true,
+        ..entry(a, false, false)
+    };
+    let later = base() + Duration::from_secs(5);
+    assert!(plan_at(&mut ledger, vec![rehide.clone()], base()).is_empty());
+    assert!(plan_at(&mut ledger, vec![rehide.clone()], later).is_empty());
+    ledger.rearm_abandoned();
+    assert_eq!(plan_at(&mut ledger, vec![rehide], later), vec![Planned::Hide(a)]);
 }
 
 #[test]
@@ -184,6 +240,8 @@ fn a_needed_application_is_never_hidden_even_shared_across_displays_and_inactive
         externally_hidden: false,
         host: false,
         rehide: false,
+        forced: None,
+        restore_pending: false,
     };
     assert!(plan(&mut ledger, vec![shared]).is_empty());
     assert!(ledger.owned().is_empty());

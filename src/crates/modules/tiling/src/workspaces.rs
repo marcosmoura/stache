@@ -260,6 +260,82 @@ pub struct AppVisibility {
     /// one of its windows on a hidden workspace: a "shown outside Stache"
     /// suppression is dropped so it is hidden again.
     pub rehide: bool,
+    /// The application is on screen against the requirement: its windows on
+    /// non-visible workspaces are parked (see [`forced_trigger`]).
+    pub forced: Option<ForcedTrigger>,
+    /// A restore of one of its parked windows is not acknowledged yet: the
+    /// application must not be unhidden meanwhile (filled by part 02's writes).
+    pub restore_pending: bool,
+}
+
+/// Why an application is forced visible (overview decision 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForcedTrigger {
+    /// (a) It is active for a window Tiling does not manage (the mark).
+    UnmanagedFront,
+    /// (b) The ledger holds a "shown outside Stache" suppression.
+    ShownOutside,
+    /// (b) The ledger holds an `Ambiguous` record while it reads visible.
+    Ambiguous,
+    /// (c) It reads shown while a hide is wanted and no hide work exists.
+    ObservedShown,
+}
+
+impl ForcedTrigger {
+    /// The stable name used in status and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnmanagedFront => "unmanagedFront",
+            Self::ShownOutside => "shownOutside",
+            Self::Ambiguous => "ambiguous",
+            Self::ObservedShown => "observedShown",
+        }
+    }
+}
+
+/// The forced-visible trigger of one application entry (overview decision 1).
+///
+/// Pure: `fact` is the ledger's read-only fact for this turn, passed in by
+/// the actor after its plan. Without a fact, (b) and (c) never apply, so a
+/// state the actor has not informed is never forced through the ledger.
+#[must_use]
+pub fn forced_trigger(
+    state: &TilingState,
+    app: &AppVisibility,
+    fact: Option<&crate::visibility::LedgerFact>,
+) -> Option<ForcedTrigger> {
+    let application = app.application;
+    if !app.needed_by.is_empty() || app.host || app.inactive_in.is_empty() {
+        return None;
+    }
+    // Option A: an activation is decided by its focus read, never by a park.
+    let active = state.active_application == Some(application);
+    if active && state.pending_focus.inflight.contains(&application) {
+        return None;
+    }
+    if active && state.pending_focus.unmanaged == Some(application) {
+        return Some(ForcedTrigger::UnmanagedFront);
+    }
+    // Still deciding: an unresolved read waits for its re-read (no read is in
+    // flight between two tries). Only the mark (a) parks an active
+    // application; (b) and (c) wait for its focus decision.
+    if active && state.pending_focus.reread.is_some_and(|(held, _)| held == application) {
+        return None;
+    }
+    let fact = fact?;
+    // An activation may still follow a fresh show: it decides first.
+    if fact.fresh_show {
+        return None;
+    }
+    if fact.suppressed {
+        return Some(ForcedTrigger::ShownOutside);
+    }
+    if fact.ambiguous && !app.externally_hidden {
+        return Some(ForcedTrigger::Ambiguous);
+    }
+    (!app.externally_hidden && app.hide_wanted && !fact.hide_work())
+        .then_some(ForcedTrigger::ObservedShown)
 }
 
 /// Why isolation is only partial.
@@ -332,12 +408,20 @@ impl VisibilityRequirement {
 
 /// Aggregates the visibility requirement over every visible workspace.
 #[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear aggregation: entries, Finder, windowless host, kept last"
+)]
 pub fn visibility_requirement(state: &TilingState) -> VisibilityRequirement {
     #[derive(Default)]
     struct Acc {
         needed_by: BTreeSet<WorkspaceId>,
         displays: BTreeSet<DisplayId>,
         inactive: BTreeSet<WorkspaceId>,
+        unparked_inactive: BTreeSet<WorkspaceId>,
+        /// A parked window sits on a visible workspace: its restore is owed
+        /// by this turn's parking step, after the visibility plan.
+        reveal_owed: bool,
     }
     let mut acc: BTreeMap<ApplicationId, Acc> = BTreeMap::new();
     for workspace in &state.workspaces {
@@ -349,8 +433,14 @@ pub fn visibility_requirement(state: &TilingState) -> VisibilityRequirement {
             if workspace.visible {
                 entry.needed_by.insert(workspace.id);
                 entry.displays.insert(workspace.screen);
+                entry.reveal_owed |= state.parking.records.contains_key(token);
             } else {
                 entry.inactive.insert(workspace.id);
+                // A parked window is off screen: it is not a window that
+                // stays visible, so it does not count toward the conflict.
+                if !state.parking.records.contains_key(token) {
+                    entry.unparked_inactive.insert(workspace.id);
+                }
             }
         }
     }
@@ -359,12 +449,12 @@ pub fn visibility_requirement(state: &TilingState) -> VisibilityRequirement {
         let needed = !entry.needed_by.is_empty();
         let needed_by: Vec<WorkspaceId> = entry.needed_by.into_iter().collect();
         let inactive: Vec<WorkspaceId> = entry.inactive.into_iter().collect();
-        if needed && !inactive.is_empty() {
+        if needed && !entry.unparked_inactive.is_empty() {
             out.conflicts.push(VisibilityConflict {
                 application,
                 kind: ConflictKind::InactiveWindowsStayVisible,
                 needed_by: needed_by.clone(),
-                affected: inactive.clone(),
+                affected: entry.unparked_inactive.iter().copied().collect(),
             });
         }
         if entry.displays.len() > 1 {
@@ -383,8 +473,15 @@ pub fn visibility_requirement(state: &TilingState) -> VisibilityRequirement {
             needed_by,
             inactive_in: inactive,
             host: false,
-            rehide: state.pending_focus.rehide
-                && state.pending_focus.unmanaged == Some(application),
+            // The mark ended with windows still parked (decision 2): hidden
+            // again through rehide, and the restore follows the hide.
+            rehide: (state.pending_focus.rehide
+                && state.pending_focus.unmanaged == Some(application))
+                || (state.parking.marked.contains(&application)
+                    && state.pending_focus.unmanaged != Some(application)
+                    && state.parking.parks(application)),
+            forced: None,
+            restore_pending: entry.reveal_owed || state.parking.restore_pending(application),
         });
     }
     for application in finders(state) {
@@ -402,6 +499,8 @@ pub fn visibility_requirement(state: &TilingState) -> VisibilityRequirement {
                 externally_hidden: state.apps.get(&application).is_some_and(|app| app.hidden),
                 host: true,
                 rehide: false,
+                forced: None,
+                restore_pending: false,
             }),
         }
     }
@@ -418,6 +517,8 @@ pub fn visibility_requirement(state: &TilingState) -> VisibilityRequirement {
             externally_hidden: state.apps.get(&application).is_some_and(|app| app.hidden),
             host: true,
             rehide: false,
+            forced: None,
+            restore_pending: false,
         });
     }
     if out.desktop_host.is_none() {
@@ -428,7 +529,16 @@ pub fn visibility_requirement(state: &TilingState) -> VisibilityRequirement {
         }
     }
     out.apps.sort_by_key(|app| app.application);
+    fill_forced(state, &mut out);
     out
+}
+
+/// Sets every entry's [`AppVisibility::forced`] from the ledger facts.
+fn fill_forced(state: &TilingState, out: &mut VisibilityRequirement) {
+    for index in 0..out.apps.len() {
+        let fact = state.parking.facts.get(&out.apps[index].application);
+        out.apps[index].forced = forced_trigger(state, &out.apps[index], fact);
+    }
 }
 
 /// The frontmost application, when it is wanted hidden and would be the last

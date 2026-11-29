@@ -66,7 +66,7 @@ use stache_macos::{
 };
 use stache_sdk::CancellationToken;
 
-use crate::actor::{AppDirectory, DRAIN_QUANTUM, DrainOutcome, FrameControl};
+use crate::actor::{AppDirectory, DRAIN_QUANTUM, DrainOutcome, FRAME_PLAN_DEADLINE, FrameControl};
 use crate::backend::WindowBackend;
 use crate::state::AppInfo;
 use crate::workspaces::VisibilityRequirement;
@@ -432,6 +432,37 @@ pub enum Observation {
     Gone,
 }
 
+/// What the ledger knows about one application, read-only, for the
+/// forced-visible trigger (`workspaces::forced_trigger`). Ledger logic stays
+/// here; the requirement only reads these flags.
+// Independent facts about one record, not a state machine.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LedgerFact {
+    /// A "shown outside Stache" suppression is held.
+    pub suppressed: bool,
+    /// The record is `Ambiguous`.
+    pub ambiguous: bool,
+    /// A hide is in flight or `PendingIssued`/`PendingPossible` (not abandoned).
+    pub hide_pending: bool,
+    /// The record waits for an observation ([`CONFIRMATION_TIMEOUT`]).
+    pub confirming: bool,
+    /// This turn's plan hides the application.
+    pub hide_planned: bool,
+    /// It read shown less than the activation grace ago: an activation may
+    /// still follow (Cmd-Tab can report the unhide first), so (b) and (c)
+    /// wait for it (option A). Set by the actor, which owns the clock.
+    pub fresh_show: bool,
+}
+
+impl LedgerFact {
+    /// Whether the ledger holds any hide work for the application.
+    #[must_use]
+    pub const fn hide_work(&self) -> bool {
+        self.hide_pending || self.confirming || self.hide_planned
+    }
+}
+
 /// A request the actor decided to make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Planned {
@@ -486,6 +517,9 @@ pub struct Ledger {
     /// The current host choice was observed active: its activation is
     /// satisfied and never sent again for this choice.
     host_seen_active: bool,
+    /// Since when each application's unhide waits for its parked windows'
+    /// restores to be acknowledged (bounded by [`FRAME_PLAN_DEADLINE`]).
+    restore_waits: BTreeMap<ApplicationId, Instant>,
 }
 
 impl Ledger {
@@ -512,6 +546,7 @@ impl Ledger {
             .filter_map(|entry| entry.wait_since)
             .chain(self.host_activation.and_then(|(_, since)| since))
             .map(|since| since + CONFIRMATION_TIMEOUT)
+            .chain(self.restore_waits.values().map(|since| *since + FRAME_PLAN_DEADLINE))
             .filter(|due| *due > now)
             .min()
     }
@@ -519,6 +554,10 @@ impl Ledger {
     /// Plans hides and unhides from a requirement at actor time `now`. With
     /// `enabled` false (no authority, or sealed) it only clears applications
     /// that are gone.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one linear pass over the requirement's applications"
+    )]
     pub fn plan(
         &mut self,
         requirement: &VisibilityRequirement,
@@ -536,6 +575,9 @@ impl Ledger {
             return Vec::new();
         }
         let mut planned = Vec::new();
+        self.restore_waits.retain(|application, _| {
+            requirement.app(*application).is_some_and(|app| app.restore_pending)
+        });
         let hold = self.plan_activation(requirement, now, &mut planned);
         for app in &requirement.apps {
             // Finder without a tracked window hosts the desktop: it is shown.
@@ -602,6 +644,15 @@ impl Ledger {
                     if needed {
                         entry.hide_attempts = 0;
                         entry.wait_since = None;
+                        // A parked window's restore goes out while the
+                        // application is still hidden: the unhide waits for
+                        // its acknowledgement, at most `FRAME_PLAN_DEADLINE`.
+                        if owned && app.restore_pending {
+                            let since = *self.restore_waits.entry(app.application).or_insert(now);
+                            if now.saturating_duration_since(since) < FRAME_PLAN_DEADLINE {
+                                continue;
+                            }
+                        }
                         if owned && entry.unhide_failures < MAX_UNHIDE_FAILURES {
                             entry.unhide_inflight = true;
                             planned.push(Planned::Unhide(app.application));
@@ -1068,6 +1119,51 @@ impl Ledger {
     #[must_use]
     pub fn diagnostics(&self) -> Vec<String> { self.log.iter().cloned().collect() }
 
+    /// The read-only facts forced-visible parking needs about `application`
+    /// (see [`LedgerFact`]). `planned` is this turn's plan: a hide in it is
+    /// hide work, so a plain workspace switch is never forced visible.
+    #[must_use]
+    pub fn fact(
+        &self,
+        application: ApplicationId,
+        planned: &[Planned],
+        now: Instant,
+    ) -> LedgerFact {
+        let entry = self.entries.get(&application).filter(|entry| !entry.abandoned);
+        LedgerFact {
+            suppressed: self.suppressed.contains(&application),
+            ambiguous: self
+                .entries
+                .get(&application)
+                .is_some_and(|entry| entry.ownership == Ownership::Ambiguous),
+            hide_pending: entry.is_some_and(|entry| {
+                entry.hide_inflight
+                    || matches!(
+                        entry.ownership,
+                        Ownership::PendingIssued | Ownership::PendingPossible
+                    )
+            }),
+            confirming: entry.is_some_and(|entry| {
+                !entry.unhide_sent
+                    && entry.wait_since.is_some_and(|since| {
+                        now.saturating_duration_since(since) < CONFIRMATION_TIMEOUT
+                    })
+            }),
+            hide_planned: planned.contains(&Planned::Hide(application)),
+            fresh_show: false,
+        }
+    }
+
+    /// Test seed: an owned record whose hide re-sends were all spent.
+    #[cfg(test)]
+    pub fn seed_abandoned(&mut self, application: ApplicationId) {
+        self.seed(application, Ownership::Confirmed);
+        if let Some(entry) = self.entries.get_mut(&application) {
+            entry.abandoned = true;
+            entry.hide_attempts = MAX_HIDE_ATTEMPTS;
+        }
+    }
+
     /// Whether `application` is suppressed after an external show.
     #[must_use]
     pub fn is_suppressed(&self, application: ApplicationId) -> bool {
@@ -1122,6 +1218,9 @@ struct Book {
     /// Display names of the applications the actor planned for, used only by
     /// the timing lines (see [`VisibilityControl::name_apps`]).
     names: BTreeMap<ApplicationId, String>,
+    /// Applications with a parked window's restore owed or unacknowledged,
+    /// set by the actor each turn: a focus unhide waits for those writes.
+    restoring: BTreeSet<ApplicationId>,
 }
 
 /// A refused public request whose `AXHidden` fallback was deferred.
@@ -1272,6 +1371,9 @@ pub enum FocusStep {
     Activate(ActivationOutcome),
     /// `AXRaise` through the backend issuance gate.
     Raise(WindowActionOutcome),
+    /// The unhide waited for a parked window's restore: `true` when it was
+    /// acknowledged, `false` when [`FRAME_PLAN_DEADLINE`] expired first.
+    RestoreWait(bool),
     /// A step did not run.
     Skipped(&'static str),
 }
@@ -1454,6 +1556,31 @@ impl VisibilityControl {
         let mut book = self.book();
         book.fold();
         book.ledger.observe(application, observation);
+    }
+
+    /// The ledger facts of `applications` for forced-visible parking, after
+    /// this turn's `planned` requests (see [`Ledger::fact`]).
+    #[must_use]
+    pub fn facts(
+        &self,
+        applications: impl IntoIterator<Item = ApplicationId>,
+        planned: &[Planned],
+        now: Instant,
+    ) -> BTreeMap<ApplicationId, LedgerFact> {
+        let mut book = self.book();
+        book.fold();
+        let facts = applications
+            .into_iter()
+            .map(|application| (application, book.ledger.fact(application, planned, now)))
+            .collect();
+        drop(book);
+        facts
+    }
+
+    /// Replaces the applications whose parked windows' restores are owed or
+    /// unacknowledged (see [`Self::execute_focus`]).
+    pub fn set_restoring(&self, restoring: BTreeSet<ApplicationId>) {
+        self.book().restoring = restoring;
     }
 
     /// A focus effect was queued: the drain waits for it.
@@ -2154,6 +2281,13 @@ impl VisibilityControl {
             if self.is_sealed() {
                 steps.push(FocusStep::Skipped("sealed"));
                 break 'run;
+            }
+            // A restore of a parked window lands while the application is
+            // still hidden: the unhide waits for its write, at most
+            // `FRAME_PLAN_DEADLINE` (the write is queued before this focus).
+            if self.book().restoring.contains(&application) {
+                let waited = frames.wait_idle(application, FRAME_PLAN_DEADLINE, exec.cancel);
+                steps.push(FocusStep::RestoreWait(waited));
             }
             let claimed = {
                 let mut book = self.book();

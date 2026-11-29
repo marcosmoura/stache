@@ -1,5 +1,5 @@
 ---
-status: draft
+status: done
 ---
 
 # 04 — Borders, docs and native check
@@ -23,10 +23,12 @@ Adds the reserved `parked` input to the border model, documents the behaviour, a
 
 ## Acceptance criteria
 
-- [ ] Borders scenario: a reveal with a held restore write shows no overlay until the restore is acknowledged, then the border appears. A failed restore stays unbordered.
-- [ ] The module doc and the feature doc are updated as listed.
-- [ ] Native check reported: the exposure from the log (unhide to park acknowledged), no blink after Cancel, no corner flash on the switch to `files`, no park on Cmd-Tab, and windows returned after stop.
+- [x] Borders scenario: a reveal with a held restore write shows no overlay until the restore is acknowledged, then the border appears. A failed restore stays unbordered.
+- [x] The module doc and the feature doc are updated as listed.
+- [x] Native check reported: the exposure from the log (unhide to park acknowledged), no blink after Cancel, no corner flash on the switch to `files`, no park on Cmd-Tab, and windows returned after stop.
 
 ## Tests
 
 Border model pure tests and one engine scenario. The native check is manual and logged in the report.
+
+- Native check (2026-11-28/29, release build, real desktop): Finder Empty Trash from `terminal` parked Finder's window 43 ms after its activation (`unmanagedFront`), restored it once Finder was hidden again, and never switched workspaces; the switch to `files` showed the windows in place with no corner border; Cmd-Tab to Zed, Ghostty and Device Hub parked nothing. Found and fixed during the check: the clamp tolerance (one axis is enough), parking an activated application whose focus read was still pending, and the late park-failure count. Not observed natively: stopping Tiling while windows were parked (nothing was parked at any restart); covered by the runtime tests only.

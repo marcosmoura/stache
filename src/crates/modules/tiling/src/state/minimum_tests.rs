@@ -698,6 +698,28 @@ fn growth_teaches_no_minimum_while_the_drag_observer_is_degraded() {
     assert_eq!(world.inferred(0), None);
 }
 
+/// A parked window reads its park frame or macOS's clamp, never a minimum
+/// (forced-visible parking, part 01): growth past its applied size teaches
+/// nothing, and the read counts as an ignored park echo.
+#[test]
+fn growth_of_a_parked_window_teaches_no_minimum() {
+    let mut world = settled_grid();
+    let window = world.windows[0];
+    let home = world.frame(0);
+    world.state.parking.records.insert(window, crate::state::ParkRecord {
+        park: Rect::new(1919.0, 1079.0, home.width, home.height),
+        home,
+        attempt: None,
+        failed: None,
+        retried: false,
+    });
+    let grown = Rect::new(14.0, 14.0, 1100.0, 1172.0);
+    world.zed.frames.insert(window, grown);
+    world.observe(window, grown);
+    assert_eq!(world.inferred(0), None);
+    assert!(world.state.diagnostics.park_echoes_ignored >= 1);
+}
+
 /// A window zoomed or maximized to the usable area of its display is not
 /// re-asserting a minimum: nothing is learned.
 #[test]

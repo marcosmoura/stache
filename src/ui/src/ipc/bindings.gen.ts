@@ -3563,6 +3563,91 @@ export type TilingConfig_Serialize = {
 	borders: BordersConfig_Serialize,
 };
 
+/**  One application with parked windows. */
+export type TilingParkedApp = TilingParkedApp_Serialize | TilingParkedApp_Deserialize;
+
+/**  One application with parked windows. */
+export type TilingParkedApp_Deserialize = {
+	/**  The application's process identifier (never the opaque token). */
+	application: number,
+	/**  The application name. */
+	name: string,
+	/**  The bundle identifier. */
+	bundleId: string,
+	/**  Its parked windows. */
+	windows: number,
+	/**
+	 *  Why it is parked: `unmanagedFront`, `shownOutside`, `ambiguous` or
+	 *  `observedShown`.
+	 */
+	trigger: string,
+	/**  How long it has had parked windows, in milliseconds, when known. */
+	sinceMs?: number | null,
+};
+
+/**  One application with parked windows. */
+export type TilingParkedApp_Serialize = {
+	/**  The application's process identifier (never the opaque token). */
+	application: number,
+	/**  The application name. */
+	name: string,
+	/**  The bundle identifier. */
+	bundleId: string,
+	/**  Its parked windows. */
+	windows: number,
+	/**
+	 *  Why it is parked: `unmanagedFront`, `shownOutside`, `ambiguous` or
+	 *  `observedShown`.
+	 */
+	trigger: string,
+	/**  How long it has had parked windows, in milliseconds, when known. */
+	sinceMs: number | null,
+};
+
+/**
+ *  Forced-visible parking: windows of an application shown against the
+ *  requirement moved off screen until they may be seen again.
+ */
+export type TilingParkingStatus = TilingParkingStatus_Serialize | TilingParkingStatus_Deserialize;
+
+/**
+ *  Forced-visible parking: windows of an application shown against the
+ *  requirement moved off screen until they may be seen again.
+ */
+export type TilingParkingStatus_Deserialize = {
+	/**  One entry per application with parked windows. */
+	active: TilingParkedApp_Deserialize[],
+	/**  Park writes issued (retries included). */
+	parks: number,
+	/**  Restore writes issued (retries included). */
+	restores: number,
+	/**  Park or restore writes that failed after their one retry. */
+	failed: number,
+	/**  Park readbacks macOS clamped back on screen past the tolerance. */
+	clamped: number,
+	/**  Observed frames of parked or restoring windows not taken as user input. */
+	echoesIgnored: number,
+};
+
+/**
+ *  Forced-visible parking: windows of an application shown against the
+ *  requirement moved off screen until they may be seen again.
+ */
+export type TilingParkingStatus_Serialize = {
+	/**  One entry per application with parked windows. */
+	active: TilingParkedApp_Serialize[],
+	/**  Park writes issued (retries included). */
+	parks: number,
+	/**  Restore writes issued (retries included). */
+	restores: number,
+	/**  Park or restore writes that failed after their one retry. */
+	failed: number,
+	/**  Park readbacks macOS clamped back on screen past the tolerance. */
+	clamped: number,
+	/**  Observed frames of parked or restoring windows not taken as user input. */
+	echoesIgnored: number,
+};
+
 /**  Where the runtime is in its lifecycle. */
 export type TilingRuntimeState =
 /**  Nothing is installed or spawned. */
@@ -3614,6 +3699,11 @@ export type TilingRuntimeStatus_Deserialize = {
 	 *  because another visible workspace needs them (partial isolation).
 	 */
 	visibilityConflicts: number,
+	/**
+	 *  Forced-visible parking: applications with parked windows and the
+	 *  park and restore counters since start.
+	 */
+	parking: TilingParkingStatus_Deserialize,
 };
 
 /**  The runtime observation published to the host. */
@@ -3650,6 +3740,11 @@ export type TilingRuntimeStatus_Serialize = {
 	 *  because another visible workspace needs them (partial isolation).
 	 */
 	visibilityConflicts: number,
+	/**
+	 *  Forced-visible parking: applications with parked windows and the
+	 *  park and restore counters since start.
+	 */
+	parking: TilingParkingStatus_Serialize,
 };
 
 /**  What the Bar strip renders for Tiling. */

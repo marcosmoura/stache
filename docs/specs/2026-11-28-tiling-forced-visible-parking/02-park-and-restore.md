@@ -1,5 +1,5 @@
 ---
-status: draft
+status: done
 ---
 
 # 02 — Park and restore effects
@@ -51,3 +51,4 @@ Effect-order scenarios go in `runtime_tests` (real sharded adapter, fake backend
 ## Notes
 
 - The first frames after macOS unhides the application still show the windows (decision 13). Do not use SkyLight.
+- Implementation decisions (accepted 2026-11-28): triggers (b) and (c) wait an activation grace of 100 ms after the application reads shown, because macOS can deliver the unhidden notice a turn before the activation and a Cmd-Tab must never park (trigger (a) is not delayed; an `open -g` show is exposed up to 100 ms longer). Revisited 2026-11-29: the grace stays. No state proves that no activation will follow an unhide (`open -g` is never followed by one, so waiting for an activation would never park it), and `NSWorkspace.frontmostApplication` is updated from the same notification stream, so it can be just as stale as the activation notice. An unhide reported late, after the activation, is covered by state instead: (b) and (c) never force the active application while its focus decision is pending (read in flight or re-read pending). Restore echoes are absorbed for 300 ms (`RESTORE_ECHO_SETTLE`) after the restore is acknowledged. Held-restore runtime tests hold only the application's frame writes (`hold_application`), not every send.

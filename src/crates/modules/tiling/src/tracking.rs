@@ -236,6 +236,10 @@ pub struct TrackingRuntime {
     probe: Option<StageProbe>,
     /// The activation watch; dropped with the runtime.
     frontmost: Mutex<Option<stache_macos::FrontmostWatch>>,
+    /// The stop restore of parked windows ran (once per runtime).
+    parking_restored: std::sync::atomic::AtomicBool,
+    /// Why the stop restore did not finish, for the stop's status note.
+    parking_note: Mutex<Option<String>>,
 }
 
 /// Resolves metadata for a launch and submits one lifecycle input. Runs on the
@@ -459,6 +463,8 @@ impl TrackingRuntime {
             last_topology: std::sync::atomic::AtomicU64::new(0),
             probe: options.probe.clone(),
             frontmost: Mutex::new(None),
+            parking_restored: std::sync::atomic::AtomicBool::new(false),
+            parking_note: Mutex::new(None),
         };
         if !options.defer_begin {
             let _ = runtime.ingress.submit(Input::Start(stamp));
@@ -636,6 +642,36 @@ impl TrackingRuntime {
         self.gate.publish(self.stamp.registry, revision);
         drop(authority);
         self.ingress.submit(Input::FrameWrites(true)).is_ok()
+    }
+
+    /// The stop restore of forced-visible parking (part 03), before the seal:
+    /// one actor turn writes `home` to every parked window, and this waits for
+    /// those writes within `budget` (the frame drain's). Runs once per runtime;
+    /// returns at once without parked windows or without frame authority (a
+    /// sealed runtime can write nothing). An unanswered turn or write is kept
+    /// as a stop note ([`Self::take_parking_note`]), never owed. `true` when
+    /// the stop turn was requested.
+    pub fn restore_parked(&self, budget: Duration) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.parking_restored.swap(true, Ordering::SeqCst) || !self.is_authorized() {
+            return false;
+        }
+        let snapshot = self.cell.load();
+        if snapshot.parking.is_empty() && snapshot.restoring == 0 {
+            return false;
+        }
+        if let Err(note) =
+            crate::actor::restore_parked_before_seal(&self.ingress, &self.frames, budget)
+        {
+            *self.parking_note.lock().unwrap_or_else(PoisonError::into_inner) = Some(note);
+        }
+        true
+    }
+
+    /// The note of a stop restore that did not answer in time, once.
+    #[must_use]
+    pub fn take_parking_note(&self) -> Option<String> {
+        self.parking_note.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     /// Withdraws the authority for good: one atomic store, independent of any

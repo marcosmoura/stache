@@ -419,6 +419,10 @@ pub struct StatusDto {
     /// Passive drag health (additive: absent from older answers).
     #[serde(default)]
     pub drag: StatusDragDto,
+    /// Forced-visible parking: parked applications and counters. Always
+    /// written; read as empty from an older answer.
+    #[serde(default)]
+    pub parking: crate::status::TilingParkingStatus,
 }
 
 /// Passive drag: whether it runs, gesture counts by outcome and the last one.

@@ -313,6 +313,11 @@ pub enum Input {
     /// application came due: read its focused window again while nothing else
     /// decided the focus.
     RereadFocus(ApplicationId),
+    /// Tiling stops (forced-visible parking, part 03): every parked window is
+    /// released and its `home` written in this turn, before the seal, and
+    /// nothing is parked again. The actor answers `ack` with the restored
+    /// windows once their writes are queued.
+    StopParking(crate::actor::StopAck),
     /// Test hook: panics inside the transition (unwind builds).
     #[cfg(test)]
     PanicForTest,
@@ -751,9 +756,120 @@ impl EnhancedUiStats {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VisibilityLedger {}
 
+/// One window parked off screen while its application is forced visible.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParkRecord {
+    /// The park frame (see [`crate::parking::park_frame`]).
+    pub park: Rect,
+    /// The last observed frame that is not a park frame, captured before the
+    /// first park write. The restore target; never updated from a park echo.
+    pub home: Rect,
+    /// The park write's own attempt (part 02); never `records.attempt`.
+    pub attempt: Option<FrameAttempt>,
+    /// The AX reason of a park that failed after its one retry (part 02).
+    pub failed: Option<String>,
+    /// The one retry of a failed park was spent.
+    pub retried: bool,
+}
+
+/// Why a parked window is released (overview decision 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseCause {
+    /// Its application is hidden again (observed, or our hide confirmed).
+    Hidden,
+    /// Its workspace is visible (revealed, or the window moved to a visible one).
+    Revealed,
+    /// It became minimized, fullscreen, an inactive tab or suspended.
+    Ineligible,
+    /// Tiling stops (stop or disable): every parked window goes `home` before
+    /// the seal (overview decision 10).
+    Stopped,
+}
+
+/// A released window whose restore to `home` is planned and not settled yet.
+/// Its frames stay isolated from user-frame logic until part 02 settles it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoreRecord {
+    /// The restore target.
+    pub home: Rect,
+    /// Why it was released.
+    pub cause: ReleaseCause,
+    /// The restore write's own attempt (part 02).
+    pub attempt: Option<FrameAttempt>,
+    /// The AX reason of a restore that failed after its one retry (part 02).
+    pub failed: Option<String>,
+    /// The one retry of a failed restore was spent.
+    pub retried: bool,
+    /// The window's park write, still unanswered when it was released: its
+    /// late answer is settled against it, so a failed park is still counted.
+    pub released_park: Option<FrameAttempt>,
+}
+
+impl RestoreRecord {
+    /// Whether the restore write is owed or waits for its acknowledgement.
+    #[must_use]
+    pub fn unacknowledged(&self) -> bool {
+        self.failed.is_none() && self.attempt.as_ref().is_none_or(FrameAttempt::in_flight)
+    }
+}
+
+/// Forced-visible parking bookkeeping (pure; see [`crate::parking`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParkBook {
+    /// Parked windows.
+    pub records: BTreeMap<WindowInstance, ParkRecord>,
+    /// Released windows whose restore is not settled.
+    pub restores: BTreeMap<WindowInstance, RestoreRecord>,
+    /// The ledger's read-only facts for this turn, copied in by the actor
+    /// (like `owned_hidden`), so the requirement stays pure.
+    pub facts: BTreeMap<ApplicationId, crate::visibility::LedgerFact>,
+    /// The trigger each application with parked windows was parked under.
+    pub triggers: BTreeMap<ApplicationId, crate::workspaces::ForcedTrigger>,
+    /// Applications parked under the unmanaged mark: once the mark ends with
+    /// windows still parked, they are hidden again through rehide.
+    pub marked: BTreeSet<ApplicationId>,
+    /// Tiling is stopping (part 03): every parked window is released and
+    /// restored at once, and nothing is parked again.
+    pub stopping: bool,
+}
+
+impl ParkBook {
+    /// Whether a restore of one of `application`'s windows is owed or not
+    /// acknowledged yet (a failed one no longer holds anything).
+    #[must_use]
+    pub fn restore_pending(&self, application: ApplicationId) -> bool {
+        self.restores
+            .iter()
+            .any(|(token, restore)| token.application() == application && restore.unacknowledged())
+    }
+
+    /// Whether `application` has parked windows.
+    #[must_use]
+    pub fn parks(&self, application: ApplicationId) -> bool {
+        self.records.keys().any(|token| token.application() == application)
+    }
+
+    /// Whether `token`'s observed frames are not user input: it is parked, or
+    /// its restore has not settled.
+    #[must_use]
+    pub fn isolated(&self, token: &WindowInstance) -> bool {
+        self.records.contains_key(token) || self.restores.contains_key(token)
+    }
+}
+
 /// State-side diagnostics (admission counters are added when publishing).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diagnostics {
+    /// Observed frames of parked or restoring windows not taken as user input.
+    pub park_echoes_ignored: u64,
+    /// Park writes issued (retries included).
+    pub parks: u64,
+    /// Restore writes issued (retries included).
+    pub restores: u64,
+    /// Park or restore writes that failed after their one retry.
+    pub park_failures: u64,
+    /// Park readbacks macOS clamped back on screen past the tolerance.
+    pub park_clamped: u64,
     /// Events dropped for a stale epoch.
     pub stale_epoch_events: u64,
     /// Completions dropped for a stale registry or epoch.
@@ -1105,6 +1221,7 @@ pub struct TilingState {
     pub(crate) tombstones: BTreeSet<WindowInstance>,
     pub(crate) tombstone_order: VecDeque<WindowInstance>,
     pub(crate) ledger: VisibilityLedger,
+    pub(crate) parking: ParkBook,
     /// Applications Stache itself holds hidden (or is unhiding). The actor, the
     /// only writer, copies them from the visibility ledger before each
     /// transition; their windows keep their layout slot while their workspace
@@ -1135,6 +1252,100 @@ pub struct TilingState {
 }
 
 impl TilingState {
+    /// Replaces the ledger's read-only facts for forced-visible parking. The
+    /// actor calls it after its visibility plan (part 02), so the requirement
+    /// stays pure.
+    pub fn set_ledger_facts(
+        &mut self,
+        facts: BTreeMap<ApplicationId, crate::visibility::LedgerFact>,
+    ) {
+        self.parking.facts = facts;
+    }
+
+    /// One forced-visible parking step (overview decisions 1, 2, 6, 7): updates
+    /// the parked set and returns its park and restore writes with what
+    /// changed. The actor runs it after each transition (with the ledger
+    /// facts cleared, so only the unmanaged mark can park there) and again
+    /// after its visibility plan (with that turn's facts), and queues the
+    /// writes first in the application's lane, before the transition's own
+    /// effects. Without frame authority nothing is parked or restored.
+    pub fn park_step(&mut self) -> (Vec<Effect>, crate::parking::ParkChanges) {
+        let mut fx = Vec::new();
+        if !self.frames.enabled || self.stamp.is_none() {
+            return (fx, crate::parking::ParkChanges::default());
+        }
+        let changes = crate::parking::update(self);
+        let parks: Vec<WindowInstance> = self
+            .parking
+            .records
+            .iter()
+            .filter(|(_, record)| record.attempt.is_none() && record.failed.is_none())
+            .map(|(token, _)| *token)
+            .collect();
+        for token in parks {
+            frames::issue_park(self, token, &mut fx);
+        }
+        let restores: Vec<WindowInstance> = self
+            .parking
+            .restores
+            .keys()
+            .copied()
+            .filter(|token| frames::restore_due(self, *token))
+            .collect();
+        for token in restores {
+            frames::issue_restore(self, token, &mut fx);
+        }
+        (fx, changes)
+    }
+
+    /// The applications with a parked window's restore owed or not
+    /// acknowledged yet.
+    #[must_use]
+    pub fn restoring_apps(&self) -> BTreeSet<ApplicationId> {
+        self.parking
+            .restores
+            .iter()
+            .filter(|(_, restore)| restore.unacknowledged())
+            .map(|(token, _)| token.application())
+            .collect()
+    }
+
+    /// The windows whose restore is owed or not acknowledged yet.
+    #[must_use]
+    pub fn restoring_windows(&self) -> Vec<WindowInstance> {
+        self.parking
+            .restores
+            .iter()
+            .filter(|(_, restore)| restore.unacknowledged())
+            .map(|(token, _)| *token)
+            .collect()
+    }
+
+    /// The windows that must not be bordered yet (part 04): released windows
+    /// whose restore is owed, in flight or failed. A failed restore keeps its
+    /// window out of borders until a restore lands (the window is parked and
+    /// released again) or the window is gone. An acknowledged restore no
+    /// longer counts, even while its settle echoes are absorbed.
+    #[must_use]
+    pub fn restore_pending(&self) -> BTreeSet<WindowInstance> {
+        self.parking
+            .restores
+            .iter()
+            .filter(|(_, restore)| restore.unacknowledged() || restore.failed.is_some())
+            .map(|(token, _)| *token)
+            .collect()
+    }
+
+    /// The parking bookkeeping (read-only).
+    #[must_use]
+    pub const fn parking(&self) -> &ParkBook { &self.parking }
+
+    /// A restore was acknowledged and its echoes have passed: its window's
+    /// frames are ordinary again (see [`crate::parking::restore_settled`]).
+    pub fn restore_settled(&mut self, token: WindowInstance) {
+        crate::parking::restore_settled(self, token);
+    }
+
     /// Replaces the applications the runtime holds hidden. Called by the actor
     /// before a transition, so the transition itself stays pure.
     pub fn set_owned_hidden(&mut self, owned: BTreeSet<ApplicationId>) {
@@ -1206,6 +1417,7 @@ impl TilingState {
             tombstones: BTreeSet::new(),
             tombstone_order: VecDeque::new(),
             ledger: VisibilityLedger::default(),
+            parking: ParkBook::default(),
             owned_hidden: BTreeSet::new(),
             animation_fallback: BTreeSet::new(),
             tabs: TabRegistry::default(),
@@ -1451,12 +1663,33 @@ impl TilingState {
             refused_focus: self.refused_focus,
             hidden_apps: Vec::new(),
             animation_fallbacks: Vec::new(),
+            parking: self.parked_apps(),
+            restoring: self.restoring_windows().len(),
             display_layout: self.layout.clone(),
             apps: self.apps.values().cloned().collect(),
             tabs: self.tabs.status(self.windows.values().filter(|w| w.is_inactive_tab()).count()),
             drag: drag::report(self),
             enhanced_ui: self.enhanced_ui.iter().map(|(app, stats)| (*app, *stats)).collect(),
         }
+    }
+
+    /// One entry per application with parked windows, in application order.
+    fn parked_apps(&self) -> Vec<ParkedApp> {
+        let mut out: Vec<ParkedApp> = Vec::new();
+        for token in self.parking.records.keys() {
+            let application = token.application();
+            match out.iter_mut().find(|entry| entry.application == application) {
+                Some(entry) => entry.windows += 1,
+                None => out.push(ParkedApp {
+                    application,
+                    windows: 1,
+                    trigger: self.parking.triggers.get(&application).copied(),
+                    since: None,
+                }),
+            }
+        }
+        out.sort_by_key(|entry| entry.application);
+        out
     }
 
     /// The global application visibility requirement (a pure function of this
@@ -1494,6 +1727,20 @@ impl TilingState {
         state.focus = snapshot.focus;
         state
     }
+}
+
+/// One application with parked windows, for status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParkedApp {
+    /// The application.
+    pub application: ApplicationId,
+    /// Its parked windows.
+    pub windows: usize,
+    /// The trigger it was parked under.
+    pub trigger: Option<crate::workspaces::ForcedTrigger>,
+    /// How long it has had parked windows when the snapshot was published
+    /// (filled by the actor).
+    pub since: Option<std::time::Duration>,
 }
 
 /// The atomic, immutable result of the actor's last published turn.
@@ -1572,6 +1819,11 @@ pub struct TilingSnapshot {
     /// left of a cool-down when the snapshot was published (`None` is sticky;
     /// zero means on its next plan). Filled by the actor.
     pub animation_fallbacks: Vec<(crate::animation::FallbackEntry, Option<std::time::Duration>)>,
+    /// Applications with parked windows (forced-visible parking).
+    pub parking: Vec<ParkedApp>,
+    /// Released parked windows whose restore is owed or not acknowledged yet
+    /// (a stop waits for them too).
+    pub restoring: usize,
     /// The native display layout (frames, scale, built-in flag) behind `screens`.
     pub display_layout: DisplayLayout,
     /// The application catalog the actor knows, in stable application order.

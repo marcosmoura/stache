@@ -1658,6 +1658,7 @@ pub(crate) fn status(
         frame_attempts: snapshot.diagnostics.frame_attempts,
         enumeration_failures: snapshot.diagnostics.enumeration_failures,
         drag: drag_status(snapshot, drag_unavailable, drag_tap),
+        parking: crate::status::parking_status(snapshot),
     }
 }
 

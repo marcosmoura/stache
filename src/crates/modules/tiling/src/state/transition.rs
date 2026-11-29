@@ -124,6 +124,9 @@ fn apply(state: &mut TilingState, input: Input, fx: &mut Vec<Effect>) {
         Input::FrameWrites(enabled) => frames::set_enabled(state, enabled, fx),
         Input::Relayout => frames::relayout(state),
         Input::Reservations(host) => frames::apply_reservations(state, host),
+        // The release and the restore writes are the parking step's (the actor
+        // runs it right after this transition).
+        Input::StopParking(_) => state.parking.stopping = true,
         #[cfg(test)]
         Input::PanicForTest => panic!("injected transition panic"),
     }
@@ -861,7 +864,11 @@ fn ingest(
     let mut observed = observed_from(snapshot, hidden);
     // A read completing after an animation settled can show a position from the
     // motion; it is our own echo, so the confirmed frame is kept (bounded).
-    if origin.is_none() && frames::absorb_echo(state, token, observed.frame) {
+    if origin.is_none() && state.parking.isolated(&token) {
+        // A parked or restoring window: its frame is our own park or restore
+        // echo (or macOS clamping it), never user input or a minimum.
+        state.diagnostics.park_echoes_ignored += 1;
+    } else if origin.is_none() && frames::absorb_echo(state, token, observed.frame) {
         observed.frame = state.windows.get(&token).and_then(|w| w.observed.frame);
     } else if origin.is_none() && !observed.fullscreen {
         // A native fullscreen frame is not a minimum the window re-asserts.
@@ -1768,7 +1775,9 @@ fn completion(state: &mut TilingState, result: CompletionResult, fx: &mut Vec<Ef
         // frame only, through the echo guard. It never decides a minimum size,
         // a flag, an exclusion, a tab or a slot.
         CompletionResult::Geometry(token, frame) => {
-            if state.windows.contains_key(&token) {
+            if state.parking.isolated(&token) {
+                state.diagnostics.park_echoes_ignored += 1;
+            } else if state.windows.contains_key(&token) {
                 drag::observe(state, token, Some(frame), fx);
             }
             if let Some(window) = state.windows.get(&token)
@@ -1789,18 +1798,21 @@ fn completion(state: &mut TilingState, result: CompletionResult, fx: &mut Vec<Ef
             if let super::WindowActionOutcome::Stale(reason) = outcome {
                 refresh_after_departure(state, window.application(), reason);
             }
-            frames::complete(state, window, (plan_sequence, revision), &outcome, fx);
+            // A park or restore write has its own attempt and outcome.
+            if !frames::complete_parking(state, window, plan_sequence, &outcome, fx) {
+                frames::complete(state, window, (plan_sequence, revision), &outcome, fx);
+            }
         }
         // The result lives in the shared visibility control; the actor shell
         // folds it. The completion only wakes the turn.
         CompletionResult::Visibility(_) => {}
-        CompletionResult::Rejected(effect) => rejected(state, &effect),
+        CompletionResult::Rejected(effect) => rejected(state, &effect, fx),
     }
 }
 
 /// A read-only effect that could not be queued is a visible failure, never a
 /// success and never an immediate retry (which could spin while saturated).
-fn rejected(state: &mut TilingState, effect: &Effect) {
+fn rejected(state: &mut TilingState, effect: &Effect, fx: &mut Vec<Effect>) {
     match *effect {
         Effect::Track { application, .. } | Effect::Refresh { application, .. } => {
             track_failed(state, application, TrackOutcome::Unacknowledged);
@@ -1810,6 +1822,8 @@ fn rejected(state: &mut TilingState, effect: &Effect) {
             state.reconcile.relist = false;
             state.diagnostics.snapshot_refusals += 1;
         }
+        Effect::WriteFrame { window, plan_sequence, .. }
+            if frames::rejected_parking(state, window, plan_sequence, fx) => {}
         Effect::WriteFrame { window, plan_sequence, .. } => {
             frames::rejected(
                 state,

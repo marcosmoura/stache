@@ -42,12 +42,17 @@
 //! window is the one its application raises on a click, and a border directly
 //! above it would be covered until the next display frame.
 //!
-//! # Reserved: parked windows
+//! # Parked windows
 //!
-//! The snapshot-animation spec parks a window in a display corner during its
-//! animation. A parked window must not be bordered. Whichever spec lands second
-//! adds a `parked` set input to [`border_model`] and a scenario test; nothing
-//! exists for it yet.
+//! Forced-visible parking (`docs/specs/2026-11-28-tiling-forced-visible-parking`)
+//! moves the windows of an application shown against Tiling's wish to a
+//! display corner. Those windows sit on hidden workspaces, which are never
+//! bordered. The input that matters is
+//! [`TilingState::restore_pending`]: a window revealed while its restore write
+//! is owed, in flight or failed is not bordered until a restore lands, so a
+//! border never shows at the corner or flies in from it. The input is
+//! available to any other parking use (the snapshot-animation spec's corner
+//! park, for instance): such a window only has to be in that set.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -220,13 +225,14 @@ pub fn border_model(state: &TilingState, config: &BordersConfig) -> BorderModel 
     model.active_focus = focused_window.and_then(|window| focus_input(state, window));
     let width = active_width(active_state(config, model.active_focus));
     let tiling_ignore = &state.ignore;
+    let restore_pending = state.restore_pending();
 
     for workspace in state.workspaces.iter().filter(|workspace| workspace.visible) {
         for token in &workspace.order {
             let Some(window) = state.windows.get(token) else {
                 continue;
             };
-            if window.desired.workspace != Some(workspace.id) {
+            if window.desired.workspace != Some(workspace.id) || restore_pending.contains(token) {
                 continue;
             }
             let flags = state.flags_of(window);
@@ -726,6 +732,68 @@ mod tests {
         assert_eq!(model.entries[&tokens[0]].write_pending, Some(5));
         assert!(model.entries[&tokens[0]].app_hidden);
         assert_eq!(model.entries[&tokens[0]].plan_sequence, 4);
+    }
+
+    /// Marks `token` released by parking with its restore write in `status`
+    /// (`None`: owed, not issued yet), optionally failed.
+    fn restoring(
+        state: &mut TilingState,
+        token: WindowInstance,
+        status: Option<AttemptStatus>,
+        failed: Option<&str>,
+    ) {
+        let home = Rect::new(10.0, 10.0, 800.0, 600.0);
+        state.parking.restores.insert(token, crate::state::RestoreRecord {
+            home,
+            cause: crate::state::ReleaseCause::Revealed,
+            attempt: status.map(|status| crate::state::FrameAttempt {
+                plan_sequence: 9,
+                revision: 0,
+                target: home,
+                wanted: crate::outcome::FrameComponents { position: true, size: true },
+                from: Rect::new(1919.0, 1079.0, 800.0, 600.0),
+                animated: false,
+                corrective: true,
+                status,
+            }),
+            failed: failed.map(str::to_owned),
+            retried: failed.is_some(),
+            released_park: None,
+        });
+    }
+
+    /// Part 04 of the forced-visible parking spec: a revealed window whose
+    /// restore is owed, in flight or failed is not bordered; an acknowledged
+    /// one is, even while its settle echoes are absorbed.
+    #[test]
+    fn a_pending_or_failed_restore_is_not_bordered() {
+        let config = BordersConfig::default();
+        let (state, _feed, tokens) = fixture(2);
+        let (t, other) = (tokens[0], tokens[1]);
+
+        let mut s = state.clone();
+        restoring(&mut s, t, None, None);
+        assert_eq!(bordered(&s, &config), vec![other], "owed");
+        assert_eq!(s.restore_pending().into_iter().collect::<Vec<_>>(), vec![t]);
+
+        let mut s = state.clone();
+        restoring(&mut s, t, Some(AttemptStatus::InFlight), None);
+        assert_eq!(bordered(&s, &config), vec![other], "in flight");
+
+        let mut s = state.clone();
+        let refused = crate::outcome::OperationOutcome::NotAttempted {
+            reason: crate::outcome::NotAttemptedReason::Cancelled,
+            window: t,
+            plan_sequence: 9,
+        };
+        restoring(&mut s, t, Some(AttemptStatus::Settled(refused)), Some("refused"));
+        assert_eq!(bordered(&s, &config), vec![other], "failed");
+
+        let mut s = state;
+        let applied = crate::outcome::OperationOutcome::Applied { targets: Vec::new() };
+        restoring(&mut s, t, Some(AttemptStatus::Settled(applied)), None);
+        assert_eq!(bordered(&s, &config), tokens, "acknowledged");
+        assert!(s.restore_pending().is_empty());
     }
 
     #[test]

@@ -2159,3 +2159,200 @@ fn a_focus_change_orders_the_focused_border_once_and_schedules_nothing() {
         assert_eq!(rig.order_outs(), 0);
     }
 }
+
+// ------------------------------------------ forced-visible parking (part 04)
+
+/// Restore pending: the border model over a real `TilingState`, through the
+/// real park/restore write path, feeding the engine.
+mod restore_pending {
+    use stache_macos::ax::{AxPoint, AxReading, AxSize, FrameRead, WriteStatus};
+    use stache_macos::windows::{IssuedKind, NativeStatus, NotIssuedReason, WindowActionOutcome};
+
+    use super::*;
+    use crate::borders::border_model;
+    use crate::state::{CompletionResult, Effect, Input, ReleaseCause, RestoreRecord, TilingState};
+    use crate::test_support::{info, ready, step};
+
+    const HOME: Rect = Rect::new(10.0, 10.0, 800.0, 600.0);
+
+    struct World {
+        state: Option<TilingState>,
+        feed: Feed,
+    }
+
+    impl World {
+        /// One application with `n` windows on the visible workspace, frame
+        /// writes on and the planner's writes acknowledged.
+        fn new(n: u64) -> (Self, Vec<WindowInstance>) {
+            let mut feed = Feed::new(1);
+            let state = ready("com.stache.app", &[info(1, "com.editor", "Editor")], &mut feed);
+            let mut world = Self { state: Some(state), feed };
+            let mut tokens = Vec::new();
+            for serial in 1..=n {
+                let token = world.feed.token(1, serial);
+                let input = world.feed.created(token, "w", u32::try_from(10 + serial).unwrap());
+                world.send(input);
+                tokens.push(token);
+            }
+            let effects = world.send(Input::FrameWrites(true));
+            world.settle(effects);
+            (world, tokens)
+        }
+
+        fn state(&self) -> &TilingState { self.state.as_ref().expect("state") }
+
+        fn send(&mut self, input: Input) -> Vec<Effect> {
+            let (next, effects) = step(self.state.take().expect("state"), input);
+            self.state = Some(next);
+            effects
+        }
+
+        fn frame(
+            &mut self,
+            window: WindowInstance,
+            plan: u64,
+            outcome: WindowActionOutcome,
+        ) -> Vec<Effect> {
+            let stamp = self.feed.stamp;
+            let revision = self.state().config_revision;
+            self.send(Input::Completion {
+                stamp,
+                result: CompletionResult::Frame {
+                    window,
+                    plan_sequence: plan,
+                    revision,
+                    outcome,
+                },
+            })
+        }
+
+        fn ack(&mut self, window: WindowInstance, plan: u64, target: Rect) -> Vec<Effect> {
+            self.frame(window, plan, WindowActionOutcome::Issued {
+                kind: IssuedKind::Applied,
+                native: NativeStatus::Frame {
+                    position: WriteStatus::Written,
+                    size: WriteStatus::Written,
+                },
+                observed: Some(FrameRead {
+                    position: AxReading::Value(AxPoint { x: target.x, y: target.y }),
+                    size: AxReading::Value(AxSize {
+                        width: target.width,
+                        height: target.height,
+                    }),
+                }),
+            })
+        }
+
+        fn refuse(&mut self, window: WindowInstance, plan: u64) -> Vec<Effect> {
+            self.frame(
+                window,
+                plan,
+                WindowActionOutcome::NotIssued(NotIssuedReason::Cancelled),
+            )
+        }
+
+        /// Acknowledges every frame write, and the ones that follow.
+        fn settle(&mut self, mut effects: Vec<Effect>) {
+            for _ in 0..8 {
+                let pending = writes(&effects);
+                if pending.is_empty() {
+                    return;
+                }
+                effects = pending
+                    .into_iter()
+                    .flat_map(|(window, plan, target)| self.ack(window, plan, target))
+                    .collect();
+            }
+        }
+
+        /// Releases `windows` as a reveal would (their workspace became
+        /// visible) and issues their restore writes, held by the caller.
+        fn release(&mut self, windows: &[WindowInstance]) -> Vec<(WindowInstance, u64, Rect)> {
+            let mut state = self.state.take().expect("state");
+            for window in windows {
+                state.parking.restores.insert(*window, RestoreRecord {
+                    home: HOME,
+                    cause: ReleaseCause::Revealed,
+                    attempt: None,
+                    failed: None,
+                    retried: false,
+                    released_park: None,
+                });
+            }
+            let (effects, _) = state.park_step();
+            self.state = Some(state);
+            writes(&effects)
+        }
+    }
+
+    fn writes(effects: &[Effect]) -> Vec<(WindowInstance, u64, Rect)> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::WriteFrame {
+                    window, plan_sequence, target, ..
+                } => Some((*window, *plan_sequence, *target)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn update(rig: &mut Rig, world: &World, millis: u64) {
+        let model = border_model(world.state(), rig.engine.config());
+        rig.engine.update(rig.at(millis), model);
+    }
+
+    #[test]
+    fn a_held_restore_shows_no_border_until_it_is_acknowledged() {
+        let mut rig = Rig::inline();
+        let (mut world, tokens) = World::new(1);
+        let w = tokens[0];
+        let restores = world.release(&[w]);
+        assert_eq!(restores.len(), 1, "{restores:?}");
+        let (_, plan, target) = restores[0];
+        assert_eq!(target, HOME);
+
+        // The restore write is held: no overlay, however long it takes.
+        update(&mut rig, &world, 0);
+        assert_eq!(rig.engine.tick(rig.at(0) + FRAME), 0);
+        assert_eq!(rig.engine.tick(rig.at(1_000)), 0);
+        assert_eq!(rig.shows(), 0);
+        assert_eq!(rig.backend.ordered_in(), 0);
+
+        // Acknowledged: the border appears one display frame later.
+        let more = world.ack(w, plan, target);
+        world.settle(more);
+        assert!(world.state().restore_pending().is_empty());
+        update(&mut rig, &world, 1_100);
+        assert_eq!(rig.engine.tick(rig.at(1_100) + FRAME), 1);
+        assert_eq!(rig.engine.shown_windows(), vec![w]);
+    }
+
+    #[test]
+    fn a_failed_restore_stays_unbordered() {
+        let mut rig = Rig::inline();
+        let (mut world, tokens) = World::new(2);
+        let (failing, landing) = (tokens[0], tokens[1]);
+        let restores = world.release(&tokens);
+        assert_eq!(restores.len(), 2, "{restores:?}");
+        let plan_of = |token| restores.iter().find(|w| w.0 == token).expect("restore").1;
+
+        // Refused, retried once, refused again: failed.
+        let retry = writes(&world.refuse(failing, plan_of(failing)));
+        assert_eq!(retry.len(), 1, "{retry:?}");
+        assert!(writes(&world.refuse(failing, retry[0].1)).is_empty());
+        assert!(world.state().parking().restores[&failing].failed.is_some());
+        // The other restore lands.
+        let more = world.ack(landing, plan_of(landing), HOME);
+        world.settle(more);
+
+        update(&mut rig, &world, 0);
+        rig.engine.tick(rig.at(0) + FRAME);
+        rig.engine.tick(rig.at(1_000));
+        assert_eq!(rig.engine.shown_windows(), vec![landing]);
+        assert_eq!(
+            world.state().restore_pending().into_iter().collect::<Vec<_>>(),
+            vec![failing]
+        );
+    }
+}

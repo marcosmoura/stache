@@ -37,7 +37,11 @@
 //!
 //! # Stop and quarantine
 //!
-//! Stop seals the authority immediately (one atomic store), publishes the
+//! Stop first writes `home` to every window forced-visible parking moved off
+//! screen (one actor turn, then a wait bounded by the frame drain's `hop`; an
+//! unanswered write is a status note, never owed). It runs on the cancellation
+//! the registry fires before `stop`, so disable counts as a stop, and is a
+//! no-op without parked windows. Then stop seals the authority (one atomic store), publishes the
 //! stopping status, then wakes every wait and runs the owed stages in order with
 //! fresh finite waits: remove the drag observer, settle the borders (the border engine's Spaces and live-follow owners stop, then every overlay is released on the main thread and the acknowledgement is compared with the engine's handle ledger, waited for off main only), drain frame issuance, close and join the animation worker, the restore of runtime-hidden applications, the
 //! reservation watcher, the display feed, the backend epoch, the actor and the effect worker.
@@ -79,6 +83,9 @@ pub type TeardownTrace = Arc<dyn Fn(Teardown) + Send + Sync>;
 /// One teardown step, in execution order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Teardown {
+    /// The stop restore of parked windows ran before the seal (forced-visible
+    /// parking; traced only when a window was parked or restoring).
+    Parking,
     /// The authority was sealed and every wait was woken.
     Sealed,
     /// The drag observer was removed.
@@ -842,6 +849,7 @@ impl TilingModule {
         } else {
             let ambiguous = lock(&inner.ambiguous);
             let mut notes = Vec::new();
+            notes.extend(held.runtime.as_ref().and_then(|runtime| runtime.take_parking_note()));
             notes.extend(held.left_to_exit.clone());
             if !ambiguous.is_empty() {
                 notes.push(format!(
@@ -1072,10 +1080,20 @@ impl Module for TilingModule {
         let token = CancellationToken::new();
         let mut guards = Vec::new();
         // Runtime cancellation and host invalidation seal the authority and
-        // wake every wait at once, before any cleanup wait.
+        // wake every wait at once, before any cleanup wait. A stop (the
+        // registry cancels before it calls `stop`) first writes `home` to every
+        // parked window, bounded by the frame drain's budget: nothing can be
+        // written after the seal.
         let on_cancel = token.clone();
         let sealed = Arc::clone(&runtime);
+        let budget = inner.parts.timing.hop;
+        let trace = inner.parts.timing.trace.clone();
         guards.push(ctx.cancellation().on_cancel(Arc::new(move || {
+            if sealed.restore_parked(budget)
+                && let Some(trace) = &trace
+            {
+                trace(Teardown::Parking);
+            }
             sealed.quiesce();
             on_cancel.cancel();
         })));
@@ -1342,7 +1360,12 @@ impl TilingModule {
                 drag,
                 guards,
             } => {
-                // Seal first: one atomic store, independent of any stalled send.
+                // Parked windows go `home` first (bounded by the drain budget;
+                // a no-op when cancellation already ran it), then the seal: one
+                // atomic store, independent of any stalled send.
+                if run.runtime.restore_parked(self.inner.parts.timing.hop) {
+                    self.inner.trace(Teardown::Parking);
+                }
                 run.runtime.quiesce();
                 run.token.cancel();
                 lock(&run.staged).take();

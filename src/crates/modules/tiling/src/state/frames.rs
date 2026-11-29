@@ -343,8 +343,45 @@ pub(super) fn apply_reservations(state: &mut TilingState, host: HostReservations
 /// A display change: every workspace, visible or hidden, is planned against
 /// its current display and its eligible windows written right away, so no
 /// window keeps a frame from the previous arrangement.
+///
+/// A parked window is never written by that relayout (overview decision 9):
+/// it is parked again here against its workspace's new screen, and the
+/// relayout's target becomes its `home` when the plan runs.
 pub(super) fn note_display_change(state: &mut TilingState) {
     state.frames.relayout = state.workspaces.iter().map(|workspace| workspace.id).collect();
+    let parked: Vec<WindowInstance> = state.parking.records.keys().copied().collect();
+    for token in parked {
+        crate::parking::repark(state, token, None);
+    }
+}
+
+/// The hidden-workspace windows of a display relayout that parking owns
+/// (overview decision 9): a parked window, or a released one whose restore is
+/// owed and not sent yet. The relayout's target becomes their `home` (a
+/// parked window is parked again against it); nothing of the layout is
+/// written to them.
+fn hand_relayout_to_parking(
+    state: &mut TilingState,
+    background: &BTreeMap<WindowInstance, WorkspaceId>,
+    desired: &BTreeMap<WindowInstance, Rect>,
+) -> BTreeSet<WindowInstance> {
+    let mut owned = BTreeSet::new();
+    for token in background.keys() {
+        let Some(target) = desired.get(token) else { continue };
+        if state.parking.records.contains_key(token) {
+            crate::parking::repark(state, *token, Some(*target));
+            owned.insert(*token);
+        } else if let Some(restore) = state
+            .parking
+            .restores
+            .get_mut(token)
+            .filter(|restore| restore.attempt.is_none())
+        {
+            restore.home = *target;
+            owned.insert(*token);
+        }
+    }
+    owned
 }
 
 fn desired_frames(state: &mut TilingState) -> BTreeMap<WindowInstance, Rect> {
@@ -555,20 +592,23 @@ fn decide(record: &FrameRecord, target: &Rect, actual: &Rect, revision: u64) -> 
 
 /// Marks the windows of workspaces that became visible since the last plan as
 /// just revealed, and forgets windows that are no longer on a visible workspace.
-fn note_revealed(state: &mut TilingState) {
+/// Returns the windows revealed by this call.
+fn note_revealed(state: &mut TilingState) -> Vec<WindowInstance> {
     let visible: BTreeSet<WorkspaceId> = state
         .workspaces
         .iter()
         .filter(|workspace| workspace.visible)
         .map(|workspace| workspace.id)
         .collect();
+    let mut fresh = Vec::new();
     for workspace in state
         .workspaces
         .iter()
         .filter(|workspace| workspace.visible && !state.frames.last_visible.contains(&workspace.id))
     {
-        state.frames.revealed.extend(workspace.order.iter().copied());
+        fresh.extend(workspace.order.iter().copied());
     }
+    state.frames.revealed.extend(fresh.iter().copied());
     let on_visible: BTreeSet<WindowInstance> = state
         .workspaces
         .iter()
@@ -577,6 +617,70 @@ fn note_revealed(state: &mut TilingState) {
         .collect();
     state.frames.revealed.retain(|token| on_visible.contains(token));
     state.frames.last_visible = visible;
+    fresh
+}
+
+/// A floating window found at a display's park corner when its workspace is
+/// revealed is stranded (overview decision 10: Tiling stopped without its
+/// restore, or the application was relaunched while parked). It gets default
+/// positioning once: centred on its display, whatever
+/// `floating.default_position` says, because keeping the corner frame would
+/// leave it out of reach. A tiled one needs nothing: the plan writes its slot.
+fn position_stranded(state: &mut TilingState, revealed: &[WindowInstance]) {
+    for token in revealed {
+        let Some(window) = state.windows.get(token) else {
+            continue;
+        };
+        if window.desired.positioned
+            || state.parking.isolated(token)
+            || state.frames.pinned.contains_key(token)
+            || !floats(state, window)
+            || !window
+                .observed
+                .frame
+                .is_some_and(|f| crate::parking::stranded(&f, &state.layout))
+        {
+            continue;
+        }
+        // Centred on its workspace's display: the corner says nothing about
+        // where the window belongs.
+        let Some(observed) = window.observed.frame else {
+            continue;
+        };
+        let Some(display) = window
+            .desired
+            .workspace
+            .and_then(|id| state.workspaces.iter().find(|ws| ws.id == id))
+            .map(|ws| ws.screen)
+            .or_else(|| state.display_of(*token))
+        else {
+            continue;
+        };
+        let Ok((usable, _)) = display_area(state, display) else {
+            continue;
+        };
+        if let Ok(frame) = crate::presets::center_frame(&observed, &usable) {
+            state.frames.pinned.insert(*token, frame);
+            if let Some(window) = state.windows.get_mut(token) {
+                window.desired.positioned = true;
+            }
+        }
+    }
+}
+
+/// Whether the layout leaves `window` alone (explicitly floating, or on a
+/// floating workspace). Minimized, fullscreen and inactive tabs are not.
+fn floats(state: &TilingState, window: &super::WindowState) -> bool {
+    let flags = state.flags_of(window);
+    if flags.minimized || flags.fullscreen || flags.inactive_tab {
+        return false;
+    }
+    flags.explicit_floating
+        || window
+            .desired
+            .workspace
+            .and_then(|id| state.workspaces.iter().find(|ws| ws.id == id))
+            .is_some_and(|ws| ws.layout == crate::config::LayoutType::Floating)
 }
 
 /// Plans the visible workspaces (and, after a display change, the hidden ones
@@ -596,7 +700,8 @@ pub(super) fn plan_and_issue(state: &mut TilingState, fx: &mut Vec<Effect>) {
     // Windows whose own application is unconfirmed (failed, truncated, being
     // tracked or reconciled) are laid out around but never written.
     let unsettled = state.unsettled_apps();
-    note_revealed(state);
+    let revealed = note_revealed(state);
+    position_stranded(state, &revealed);
     // Windows of hidden workspaces a display change marked: written directly,
     // never animated, and even while Stache holds their application hidden (a
     // frame write never shows, activates, focuses or raises it).
@@ -607,6 +712,7 @@ pub(super) fn plan_and_issue(state: &mut TilingState, fx: &mut Vec<Effect>) {
         .flat_map(|workspace| workspace.order.iter().map(|token| (*token, workspace.id)))
         .collect();
     let desired = desired_frames(state);
+    let parking_owned = hand_relayout_to_parking(state, &background, &desired);
     // A revealed window with no frame to write (a floating window, a Grid
     // extra) is never "written or found at its target": it waits for nothing.
     state.frames.revealed.retain(|token| desired.contains_key(token));
@@ -657,7 +763,9 @@ pub(super) fn plan_and_issue(state: &mut TilingState, fx: &mut Vec<Effect>) {
             limited = true;
             break;
         }
-        if unsettled.as_ref().is_none_or(|apps| apps.contains(&token.application())) {
+        if unsettled.as_ref().is_none_or(|apps| apps.contains(&token.application()))
+            || parking_owned.contains(token)
+        {
             continue;
         }
         // The layout keeps the slot of a window whose application Stache hid
@@ -860,7 +968,7 @@ pub(super) fn relayout(state: &mut TilingState) {
 /// be attempted again, once. Other windows are left alone, so a plain click
 /// starts no plan.
 pub(super) fn force_deviating(state: &mut TilingState, tokens: &[WindowInstance]) {
-    for token in tokens {
+    for token in tokens.iter().filter(|token| !state.parking.isolated(token)) {
         let deviates =
             state.windows.get(token).and_then(|w| w.observed.frame).is_some_and(|actual| {
                 state
@@ -881,6 +989,10 @@ pub(super) fn force_deviating(state: &mut TilingState, tokens: &[WindowInstance]
 /// now is the user's (see [`FrameRecord::user_span`]).
 pub(super) fn note_user_span(state: &mut TilingState, spans: &[(WindowInstance, Rect, Rect)]) {
     for (token, from, to) in spans {
+        // A parked or restoring window's frames are not the user's.
+        if state.parking.isolated(token) {
+            continue;
+        }
         let record = state.frames.records.entry(*token).or_default();
         record.user_span = Some((*from, *to));
         record.user_span_plan = None;
@@ -901,6 +1013,9 @@ pub(super) fn clear_settle_echoes(state: &mut TilingState, tokens: &[WindowInsta
 /// cannot tell what the user did).
 pub(super) fn reset_externals(state: &mut TilingState, tokens: &[WindowInstance]) {
     for token in tokens {
+        if state.parking.isolated(token) {
+            continue;
+        }
         if let Some(record) = state.frames.records.get_mut(token) {
             record.externals = 0;
         }
@@ -1084,6 +1199,10 @@ fn learn_minimum(minimum: &mut MinimumConstraint, inferences: &mut u8, inferred:
 /// the next plan lays out around it instead of writing the rejected size back.
 pub(super) fn observe_growth(state: &mut TilingState, token: WindowInstance, frame: Option<Rect>) {
     let Some(frame) = frame else { return };
+    // A parked or restoring window reads its park frame or macOS's clamp.
+    if state.parking.isolated(&token) {
+        return;
+    }
     // A gesture in progress, or no passive observer at all (a user resize
     // would be invisible), means the growth may be the user's: learn nothing.
     if state.drag.gesture.is_some() || state.drag.degraded {
@@ -1191,6 +1310,351 @@ pub(super) fn rejected(
     attempt.status =
         AttemptStatus::Settled(OperationOutcome::NotAttempted { reason, window, plan_sequence });
     state.diagnostics.frames_not_attempted += 1;
+}
+
+// ------------------------------------------------- forced-visible parking
+
+/// Which parking write an attempt belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParkWrite {
+    Park,
+    Restore,
+    /// A park write answered after its window was released.
+    ReleasedPark,
+}
+
+/// A plan sequence of its own for one park or restore write: newer than any
+/// planner write so far, so it supersedes an animation of the window still
+/// running (overview decision 7), and the planner's next write supersedes it.
+const fn park_sequence(state: &mut TilingState) -> u64 {
+    let sequence = if state.frames.issued_plan > state.frames.plan_sequence {
+        state.frames.issued_plan + 1
+    } else {
+        state.frames.plan_sequence + 1
+    };
+    state.frames.plan_sequence = sequence;
+    state.frames.issued_plan = sequence;
+    sequence
+}
+
+/// Issues one park or restore write of `token` to `target` (overview
+/// decision 7): direct, corrective, never animated, never in
+/// `records.attempt`, and none of the planner's gates. It never activates,
+/// focuses or unhides: it is a plain AX frame write. `None` without a stamp.
+fn issue_park_write(
+    state: &mut TilingState,
+    token: WindowInstance,
+    target: Rect,
+    wanted: FrameComponents,
+    fx: &mut Vec<Effect>,
+) -> Option<FrameAttempt> {
+    let stamp = state.stamp?;
+    let window = state.windows.get(&token)?;
+    let from = window.observed.frame.unwrap_or(target);
+    let cg_window_id = window.cg_window_id;
+    let plan_sequence = park_sequence(state);
+    let revision = state.config_revision;
+    fx.push(Effect::WriteFrame {
+        stamp,
+        revision,
+        plan_sequence,
+        window: token,
+        cg_window_id,
+        target,
+        components: wanted,
+        from,
+        animate: false,
+        refresh_hz: None,
+        display: None,
+        cross_display: false,
+    });
+    Some(FrameAttempt {
+        plan_sequence,
+        revision,
+        target,
+        wanted,
+        from,
+        animated: false,
+        corrective: true,
+        status: AttemptStatus::InFlight,
+    })
+}
+
+/// Writes `token`'s park frame (position only: the size is kept).
+pub(super) fn issue_park(state: &mut TilingState, token: WindowInstance, fx: &mut Vec<Effect>) {
+    let Some(park) = state.parking.records.get(&token).map(|record| record.park) else {
+        return;
+    };
+    let wanted = FrameComponents { position: true, size: false };
+    let attempt = issue_park_write(state, token, park, wanted, fx);
+    if let Some(record) = state.parking.records.get_mut(&token)
+        && attempt.is_some()
+    {
+        record.attempt = attempt;
+        state.diagnostics.parks += 1;
+    }
+}
+
+/// Writes `token`'s `home` frame (overview decision 4).
+pub(super) fn issue_restore(state: &mut TilingState, token: WindowInstance, fx: &mut Vec<Effect>) {
+    let Some(home) = state.parking.restores.get(&token).map(|restore| restore.home) else {
+        return;
+    };
+    let wanted = FrameComponents { position: true, size: true };
+    let attempt = issue_park_write(state, token, home, wanted, fx);
+    if let Some(restore) = state.parking.restores.get_mut(&token)
+        && attempt.is_some()
+    {
+        restore.attempt = attempt;
+        state.diagnostics.restores += 1;
+    }
+}
+
+/// Whether `token`'s owed restore may go out now (overview decision 6). A
+/// window released because its application is hidden again is restored only
+/// once the hide is confirmed (it reads hidden), so it is never seen moving
+/// back over the current workspace; its workspace becoming visible ends that
+/// wait (the unhide then waits for the restore instead).
+pub(super) fn restore_due(state: &TilingState, token: WindowInstance) -> bool {
+    let Some(restore) = state.parking.restores.get(&token) else {
+        return false;
+    };
+    if restore.attempt.is_some() || restore.failed.is_some() {
+        return false;
+    }
+    // Stopping: every owed restore goes out now, before the seal (part 03).
+    if state.parking.stopping {
+        return true;
+    }
+    match restore.cause {
+        super::ReleaseCause::Hidden => {
+            state.apps.get(&token.application()).is_some_and(|app| app.hidden)
+                || state
+                    .windows
+                    .get(&token)
+                    .and_then(|w| w.desired.workspace)
+                    .is_some_and(|id| state.workspaces.iter().any(|ws| ws.id == id && ws.visible))
+        }
+        super::ReleaseCause::Revealed
+        | super::ReleaseCause::Ineligible
+        | super::ReleaseCause::Stopped => true,
+    }
+}
+
+fn park_write_of(
+    state: &TilingState,
+    window: WindowInstance,
+    plan_sequence: u64,
+) -> Option<ParkWrite> {
+    let matches = |attempt: &Option<FrameAttempt>| {
+        attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.plan_sequence == plan_sequence && attempt.in_flight())
+    };
+    if state
+        .parking
+        .records
+        .get(&window)
+        .is_some_and(|record| matches(&record.attempt))
+    {
+        Some(ParkWrite::Park)
+    } else if state
+        .parking
+        .restores
+        .get(&window)
+        .is_some_and(|restore| matches(&restore.attempt))
+    {
+        Some(ParkWrite::Restore)
+    } else if state
+        .parking
+        .restores
+        .get(&window)
+        .is_some_and(|restore| matches(&restore.released_park))
+    {
+        Some(ParkWrite::ReleasedPark)
+    } else {
+        None
+    }
+}
+
+/// Why a parking write failed, for the record and the log.
+fn failure_reason(result: &OperationOutcome) -> String {
+    match result {
+        OperationOutcome::Failed { targets, .. } => targets.first().map_or_else(
+            || "refused".to_owned(),
+            |t| format!("refused ({:?})", t.position),
+        ),
+        OperationOutcome::NotAttempted { reason, .. } => format!("not sent ({reason:?})"),
+        OperationOutcome::Stale { .. } => "the window is gone".to_owned(),
+        OperationOutcome::Partial { .. } | OperationOutcome::Applied { .. } => {
+            "macOS kept the window on screen".to_owned()
+        }
+        OperationOutcome::Uncertain { .. } => "not acknowledged".to_owned(),
+        OperationOutcome::Enqueued => "enqueued".to_owned(),
+    }
+}
+
+/// Settles a park or restore write. `false` when the acknowledgement is not
+/// one of them (the planner's [`complete`] then handles it).
+///
+/// A park lands when its readback counts as parked ([`crate::parking::park_accepted`]).
+/// A rejected or timed-out write, or a clamped readback, is retried once in
+/// this transition; then the window stays where it is with the reason
+/// (overview decision 8). A restore lands once written, or superseded by a
+/// newer write of the window (the planner's reveal write).
+pub(super) fn complete_parking(
+    state: &mut TilingState,
+    window: WindowInstance,
+    plan_sequence: u64,
+    outcome: &WindowActionOutcome,
+    fx: &mut Vec<Effect>,
+) -> bool {
+    let Some(kind) = park_write_of(state, window, plan_sequence) else {
+        return false;
+    };
+    let attempt = match kind {
+        ParkWrite::Park => state.parking.records.get(&window).and_then(|r| r.attempt.clone()),
+        ParkWrite::Restore => state.parking.restores.get(&window).and_then(|r| r.attempt.clone()),
+        ParkWrite::ReleasedPark => {
+            state.parking.restores.get(&window).and_then(|r| r.released_park.clone())
+        }
+    };
+    let Some(attempt) = attempt else { return false };
+    let result = classify_frame(window, plan_sequence, attempt.target, attempt.wanted, outcome);
+    settle_parking(state, window, kind, result, fx);
+    true
+}
+
+/// A park or restore write that was never queued (the effect queue was full):
+/// a failure like any other. `false` when it is not one of them.
+pub(super) fn rejected_parking(
+    state: &mut TilingState,
+    window: WindowInstance,
+    plan_sequence: u64,
+    fx: &mut Vec<Effect>,
+) -> bool {
+    let Some(kind) = park_write_of(state, window, plan_sequence) else {
+        return false;
+    };
+    let result = OperationOutcome::NotAttempted {
+        reason: NotAttemptedReason::QueueFull,
+        window,
+        plan_sequence,
+    };
+    settle_parking(state, window, kind, result, fx);
+    true
+}
+
+fn settle_parking(
+    state: &mut TilingState,
+    window: WindowInstance,
+    kind: ParkWrite,
+    result: OperationOutcome,
+    fx: &mut Vec<Effect>,
+) {
+    let gone = matches!(result, OperationOutcome::Stale { .. });
+    let actual = result.actual();
+    let landed = match kind {
+        ParkWrite::Park | ParkWrite::ReleasedPark => {
+            let written = matches!(
+                result,
+                OperationOutcome::Applied { .. }
+                    | OperationOutcome::Partial { .. }
+                    | OperationOutcome::Uncertain { .. }
+            );
+            let visible = crate::parking::visible_frames(&state.layout);
+            let accepted =
+                actual.is_none_or(|frame| crate::parking::park_accepted(&frame, &visible));
+            if written && !accepted {
+                state.diagnostics.park_clamped += 1;
+            }
+            written && accepted && !matches!(result, OperationOutcome::Uncertain { .. })
+        }
+        ParkWrite::Restore => matches!(
+            result,
+            OperationOutcome::Applied { .. }
+                | OperationOutcome::Partial { .. }
+                | OperationOutcome::NotAttempted {
+                    reason: NotAttemptedReason::Superseded,
+                    ..
+                }
+        ),
+    };
+    let reason = (!landed).then(|| failure_reason(&result));
+    let superseded = matches!(result, OperationOutcome::NotAttempted {
+        reason: NotAttemptedReason::Superseded | NotAttemptedReason::Sealed,
+        ..
+    });
+    let status = AttemptStatus::Settled(result);
+    if let Some(frame) = actual
+        && let Some(observed) = state.windows.get_mut(&window)
+    {
+        observed.observed.frame = Some(frame);
+    }
+    // A gone window is dropped by the next parking step: nothing to retry.
+    let retry = match kind {
+        // Released meanwhile: never retried. A park that did not land (and
+        // was not merely superseded by the restore) still counts as failed.
+        ParkWrite::ReleasedPark => {
+            if let Some(restore) = state.parking.restores.get_mut(&window) {
+                restore.released_park = None;
+            }
+            if reason.is_some() && !gone && !superseded {
+                state.diagnostics.park_failures += 1;
+            }
+            false
+        }
+        ParkWrite::Park => {
+            let Some(record) = state.parking.records.get_mut(&window) else {
+                return;
+            };
+            if let Some(attempt) = record.attempt.as_mut() {
+                attempt.status = status;
+            }
+            match reason {
+                None => {
+                    record.failed = None;
+                    false
+                }
+                Some(_) if !record.retried && !gone => {
+                    record.retried = true;
+                    true
+                }
+                Some(reason) => {
+                    record.failed = Some(reason);
+                    state.diagnostics.park_failures += 1;
+                    false
+                }
+            }
+        }
+        ParkWrite::Restore => {
+            let Some(restore) = state.parking.restores.get_mut(&window) else {
+                return;
+            };
+            if let Some(attempt) = restore.attempt.as_mut() {
+                attempt.status = status;
+            }
+            match reason {
+                None => false,
+                Some(_) if !restore.retried && !gone => {
+                    restore.retried = true;
+                    true
+                }
+                Some(reason) => {
+                    restore.failed = Some(reason);
+                    state.diagnostics.park_failures += 1;
+                    false
+                }
+            }
+        }
+    };
+    if retry {
+        match kind {
+            ParkWrite::Park => issue_park(state, window, fx),
+            ParkWrite::Restore => issue_restore(state, window, fx),
+            ParkWrite::ReleasedPark => {}
+        }
+    }
 }
 
 /// A read-only view of one window's frame state for snapshots.

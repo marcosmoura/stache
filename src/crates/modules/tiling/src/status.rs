@@ -65,6 +65,80 @@ pub struct TilingRuntimeStatus {
     /// Applications with windows on inactive workspaces that stay visible
     /// because another visible workspace needs them (partial isolation).
     pub visibility_conflicts: u32,
+    /// Forced-visible parking: applications with parked windows and the
+    /// park and restore counters since start.
+    pub parking: TilingParkingStatus,
+}
+
+/// Forced-visible parking: windows of an application shown against the
+/// requirement moved off screen until they may be seen again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TilingParkingStatus {
+    /// One entry per application with parked windows.
+    pub active: Vec<TilingParkedApp>,
+    /// Park writes issued (retries included).
+    pub parks: u32,
+    /// Restore writes issued (retries included).
+    pub restores: u32,
+    /// Park or restore writes that failed after their one retry.
+    pub failed: u32,
+    /// Park readbacks macOS clamped back on screen past the tolerance.
+    pub clamped: u32,
+    /// Observed frames of parked or restoring windows not taken as user input.
+    pub echoes_ignored: u32,
+}
+
+/// One application with parked windows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TilingParkedApp {
+    /// The application's process identifier (never the opaque token).
+    pub application: i32,
+    /// The application name.
+    pub name: String,
+    /// The bundle identifier.
+    pub bundle_id: String,
+    /// Its parked windows.
+    pub windows: u32,
+    /// Why it is parked: `unmanagedFront`, `shownOutside`, `ambiguous` or
+    /// `observedShown`.
+    pub trigger: String,
+    /// How long it has had parked windows, in milliseconds, when known.
+    pub since_ms: Option<u32>,
+}
+
+fn saturate(value: u64) -> u32 { u32::try_from(value).unwrap_or(u32::MAX) }
+
+/// The parking section of one published snapshot.
+#[must_use]
+pub fn parking_status(snapshot: &crate::state::TilingSnapshot) -> TilingParkingStatus {
+    let diagnostics = &snapshot.diagnostics;
+    TilingParkingStatus {
+        active: snapshot
+            .parking
+            .iter()
+            .map(|entry| {
+                let app =
+                    snapshot.apps.iter().find(|app| app.info.application == entry.application);
+                TilingParkedApp {
+                    application: app.map_or(0, |app| app.info.pid),
+                    name: app.map_or_default(|app| app.info.name.clone()),
+                    bundle_id: app.map_or_default(|app| app.info.bundle_id.clone()),
+                    windows: u32::try_from(entry.windows).unwrap_or(u32::MAX),
+                    trigger: entry.trigger.map_or("unknown", |t| t.as_str()).to_owned(),
+                    since_ms: entry
+                        .since
+                        .map(|since| u32::try_from(since.as_millis()).unwrap_or(u32::MAX)),
+                }
+            })
+            .collect(),
+        parks: saturate(diagnostics.parks),
+        restores: saturate(diagnostics.restores),
+        failed: saturate(diagnostics.park_failures),
+        clamped: saturate(diagnostics.park_clamped),
+        echoes_ignored: saturate(diagnostics.park_echoes_ignored),
+    }
 }
 
 #[derive(Default)]
@@ -326,6 +400,7 @@ impl TilingStatusSource {
             .unwrap_or(u32::MAX);
             status.visibility_conflicts =
                 u32::try_from(snapshot.visibility.conflicts.len()).unwrap_or(u32::MAX);
+            status.parking = parking_status(&snapshot);
             status.diagnostics.extend(tab_diagnostics(&snapshot.tabs));
             status.diagnostics.extend(enhanced_ui_diagnostics(&snapshot));
             if let Some(source) =

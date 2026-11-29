@@ -761,6 +761,14 @@ pub struct Engine {
     /// A batch kept hide fallbacks whose `HideFallback` could not be queued:
     /// the next turn queues it.
     fallback_owed: bool,
+    /// Since when each application has had parked windows (status).
+    park_since: BTreeMap<ApplicationId, Instant>,
+    /// When each restore was acknowledged: it settles once its echoes passed.
+    restore_acked: BTreeMap<WindowInstance, Instant>,
+    /// Failed park or restore writes already logged.
+    park_failed_logged: BTreeSet<WindowInstance>,
+    /// When each application last read shown (the activation grace).
+    shown_at: BTreeMap<ApplicationId, Instant>,
     diag: Diag,
 }
 
@@ -771,6 +779,97 @@ struct FocusReread {
     due: Option<Instant>,
     /// Re-reads issued so far.
     attempts: u8,
+}
+
+/// How long after an application reads shown the ledger triggers of
+/// forced-visible parking wait for an activation that may still follow
+/// (option A: an activation is decided by its focus read, never by a park).
+pub const ACTIVATION_GRACE: Duration = Duration::from_millis(100);
+
+/// How long a restore's settle echoes are absorbed after its acknowledgement
+/// before the window's frames are ordinary again (forced-visible parking).
+pub const RESTORE_ECHO_SETTLE: Duration = Duration::from_millis(300);
+
+/// The answer to [`Input::StopParking`]: the windows whose restore the stop
+/// turn left queued or running, once that turn ran (forced-visible parking,
+/// part 03). Clones share one answer.
+#[derive(Clone, Default)]
+pub struct StopAck(Arc<(Mutex<Option<Vec<WindowInstance>>>, std::sync::Condvar)>);
+
+impl StopAck {
+    /// A fresh, unanswered acknowledgement.
+    #[must_use]
+    pub fn new() -> Self { Self::default() }
+
+    /// Answers with the restored windows; a second answer is ignored.
+    pub fn answer(&self, windows: Vec<WindowInstance>) {
+        let (slot, ready) = &*self.0;
+        let mut answer = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if answer.is_none() {
+            *answer = Some(windows);
+        }
+        drop(answer);
+        ready.notify_all();
+    }
+
+    /// Waits at most `timeout` for the answer.
+    #[must_use]
+    pub fn wait(&self, timeout: Duration) -> Option<Vec<WindowInstance>> {
+        let (slot, ready) = &*self.0;
+        ready
+            .wait_timeout_while(
+                slot.lock().unwrap_or_else(PoisonError::into_inner),
+                timeout,
+                |answer| answer.is_none(),
+            )
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .clone()
+    }
+}
+
+impl std::fmt::Debug for StopAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("StopAck") }
+}
+
+impl PartialEq for StopAck {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+
+/// Writes `home` to every parked window before the seal (forced-visible
+/// parking, part 03; overview decision 10): one actor turn releases them and
+/// queues their restore writes, then this waits for those writes. Everything
+/// fits in `budget` (the frame drain's). `Err` is the stop note of a turn or a
+/// write that did not answer in time; nothing is owed for it, and the seal
+/// that follows makes a write still queued inert.
+///
+/// # Errors
+///
+/// The note when the actor or a restore write did not answer within `budget`.
+pub fn restore_parked_before_seal(
+    ingress: &Ingress,
+    frames: &FrameControl,
+    budget: Duration,
+) -> Result<usize, String> {
+    let started = Instant::now();
+    let ack = StopAck::new();
+    if ingress.submit(Input::StopParking(ack.clone())).is_err() {
+        return Err("parked windows were not restored: the actor is gone".to_owned());
+    }
+    let Some(windows) = ack.wait(budget) else {
+        return Err(
+            "parked windows were not restored: the stop turn did not run in time".to_owned(),
+        );
+    };
+    let left = budget.saturating_sub(started.elapsed());
+    if frames.wait_windows_idle(&windows, left, &CancellationToken::new()) {
+        Ok(windows.len())
+    } else {
+        Err(format!(
+            "{} parked window restore(s) did not answer before the seal",
+            windows.len()
+        ))
+    }
 }
 
 /// One incomplete window's time-based re-read.
@@ -964,6 +1063,10 @@ impl Engine {
             focus_reread: None,
             deferred_focus: Vec::new(),
             fallback_owed: false,
+            park_since: BTreeMap::new(),
+            restore_acked: BTreeMap::new(),
+            park_failed_logged: BTreeSet::new(),
+            shown_at: BTreeMap::new(),
             diag: Diag::default(),
         }
     }
@@ -1095,8 +1198,11 @@ impl Engine {
             }
             processed += 1;
         }
-        let visibility_due = self.reconcile_visibility(now);
-        self.publish_if_changed(processed);
+        let (visibility_due, planned) = self.reconcile_visibility(now);
+        let (parked, grace_due) = self.park_after_plan(&planned, now);
+        let restore_due = self.settle_restores(now);
+        self.publish_if_changed(processed + usize::from(parked || restore_due.1));
+        let restore_due = restore_due.0;
         let gesture_due = self.watch_gesture(now);
         let settle_due = self.fire_settles(now);
         let retry_due = self.fire_track_retries(now);
@@ -1115,6 +1221,8 @@ impl Engine {
                 incomplete_due,
                 focus_due,
                 borders_due,
+                restore_due,
+                grace_due,
             ]
             .into_iter()
             .flatten()
@@ -1377,6 +1485,9 @@ impl Engine {
             visibility.rearm_abandoned();
         }
         self.observe_visibility(&input);
+        if let Some((application, Observation::Shown)) = observed_visibility(&input) {
+            self.shown_at.insert(application, now);
+        }
         self.note_border_visibility(&input, now);
         if let Some(state) = &self.state {
             self.diag.input(state, &input);
@@ -1390,7 +1501,14 @@ impl Engine {
         {
             return true;
         }
+        let stop_ack = match &input {
+            Input::StopParking(ack) => Some(ack.clone()),
+            _ => None,
+        };
         let Some(mut state) = self.state.take() else {
+            if let Some(ack) = stop_ack {
+                ack.answer(Vec::new());
+            }
             return false;
         };
         // The runtime-owned hidden applications are an input of the pure
@@ -1440,6 +1558,12 @@ impl Engine {
         for (application, sign) in state.take_revived() {
             self.diag.revived(&state, application, sign);
         }
+        // Parking first: only the unmanaged mark can park here (the ledger
+        // facts of this turn are not known before its visibility plan), so the
+        // dialog's transition parks at once and a plain switch never does. Its
+        // writes are queued before this input's effects (overview decision 6).
+        state.set_ledger_facts(BTreeMap::new());
+        let (park_fx, park_changes) = state.park_step();
         // The transition may be the one that read an application visible again
         // (its shown observation): it stops being ours now, not at the next
         // input, so the border of a window nothing else will touch (a floating
@@ -1449,7 +1573,14 @@ impl Engine {
         // Borders first: an overlay of a window that left the visible workspace
         // is ordered out before this input's frame writes are queued.
         self.update_borders(now);
+        self.dispatch(park_fx);
         self.dispatch(effects);
+        self.note_parking(&park_changes, now);
+        // The stop turn's restore writes are queued now: the runtime waits for
+        // them before it seals (part 03).
+        if let (Some(ack), Some(state)) = (stop_ack, &self.state) {
+            ack.answer(state.restoring_windows());
+        }
         if retime {
             self.retime(now);
         }
@@ -1551,12 +1682,12 @@ impl Engine {
     /// [`order_batch`]). Requirement-driven only: one request per application
     /// per turn, so a hide and an unhide of the same application never share a
     /// transition. Returns when the actor must wake to resolve a lost
-    /// notification.
-    fn reconcile_visibility(&mut self, now: Instant) -> Option<Instant> {
+    /// notification, and this turn's plan (for the parking step).
+    fn reconcile_visibility(&mut self, now: Instant) -> (Option<Instant>, Vec<Planned>) {
         let focus = std::mem::take(&mut self.deferred_focus);
         let (Some(visibility), Some(state)) = (self.visibility.clone(), &self.state) else {
             self.dispatch_all(focus);
-            return None;
+            return (None, Vec::new());
         };
         let stamp = state.stamp();
         let enabled = stamp.is_some() && state.frames.enabled;
@@ -1565,7 +1696,7 @@ impl Engine {
         let planned = visibility.plan(&requirement, &live, enabled, now);
         let Some(stamp) = stamp else {
             self.dispatch_all(focus);
-            return None;
+            return (visibility.next_deadline(now), planned);
         };
         self.diag.planned(state, &planned);
         self.diag.kept_last(state, requirement.kept_last);
@@ -1595,7 +1726,7 @@ impl Engine {
             })
             .collect();
         let last = crate::workspaces::last_of_early_hides(state, &early);
-        let batch = order_batch(planned, focus, state.active_application, last, &host);
+        let batch = order_batch(planned.clone(), focus, state.active_application, last, &host);
         let mut kept_fallbacks = false;
         for item in batch {
             match item {
@@ -1643,7 +1774,102 @@ impl Engine {
                 self.note_runner_error(error);
             }
         }
-        visibility.next_deadline(now)
+        (visibility.next_deadline(now), planned)
+    }
+
+    /// The parking step after this turn's visibility plan: the ledger facts
+    /// (including the hides just planned) are copied in, so trigger (c) never
+    /// sees a plain switch, and the writes are queued. `true` when something
+    /// changed, and when the earliest activation grace ends.
+    fn park_after_plan(&mut self, planned: &[Planned], now: Instant) -> (bool, Option<Instant>) {
+        self.shown_at
+            .retain(|_, since| now.saturating_duration_since(*since) < ACTIVATION_GRACE);
+        let grace_due = self.shown_at.values().map(|since| *since + ACTIVATION_GRACE).min();
+        let Some(mut state) = self.state.take() else {
+            return (false, grace_due);
+        };
+        if let Some(visibility) = &self.visibility {
+            let apps: Vec<ApplicationId> =
+                state.visibility_requirement().apps.iter().map(|app| app.application).collect();
+            let mut facts = visibility.facts(apps, planned, now);
+            for (application, fact) in &mut facts {
+                fact.fresh_show = self.shown_at.contains_key(application);
+            }
+            state.set_ledger_facts(facts);
+        }
+        let (fx, changes) = state.park_step();
+        self.state = Some(state);
+        let moved = !fx.is_empty() || changes != crate::parking::ParkChanges::default();
+        if moved {
+            self.update_borders(now);
+        }
+        self.dispatch(fx);
+        self.note_parking(&changes, now);
+        (moved, grace_due)
+    }
+
+    /// Logs a parking step, times each parked application for status, logs
+    /// newly failed writes and tells the visibility control which unhides
+    /// must wait for a restore.
+    fn note_parking(&mut self, changes: &crate::parking::ParkChanges, now: Instant) {
+        let Some(state) = &self.state else { return };
+        self.diag.parking(state, changes);
+        let book = state.parking();
+        let parked: BTreeSet<ApplicationId> =
+            book.records.keys().map(WindowInstance::application).collect();
+        self.park_since.retain(|application, _| parked.contains(application));
+        for application in parked {
+            self.park_since.entry(application).or_insert(now);
+        }
+        let failed: Vec<(WindowInstance, String)> = book
+            .records
+            .iter()
+            .filter_map(|(token, record)| Some((*token, record.failed.clone()?)))
+            .chain(
+                book.restores
+                    .iter()
+                    .filter_map(|(token, restore)| Some((*token, restore.failed.clone()?))),
+            )
+            .collect();
+        self.park_failed_logged.retain(|token| failed.iter().any(|(t, _)| t == token));
+        for (token, reason) in failed {
+            if self.park_failed_logged.insert(token) {
+                self.diag.park_failed(state, token, &reason);
+            }
+        }
+        if let Some(visibility) = &self.visibility {
+            visibility.set_restoring(state.restoring_apps());
+        }
+    }
+
+    /// Settles the restores whose acknowledgement is older than
+    /// [`RESTORE_ECHO_SETTLE`]: their echoes have passed. Returns when the
+    /// next one is due and whether one settled.
+    fn settle_restores(&mut self, now: Instant) -> (Option<Instant>, bool) {
+        let Some(state) = self.state.as_mut() else {
+            self.restore_acked.clear();
+            return (None, false);
+        };
+        let acked: BTreeSet<WindowInstance> = state
+            .parking()
+            .restores
+            .iter()
+            .filter(|(_, restore)| !restore.unacknowledged() && restore.failed.is_none())
+            .map(|(token, _)| *token)
+            .collect();
+        self.restore_acked.retain(|token, _| acked.contains(token));
+        let (mut next, mut settled) = (None::<Instant>, false);
+        for token in acked {
+            let due = *self.restore_acked.entry(token).or_insert(now) + RESTORE_ECHO_SETTLE;
+            if now >= due {
+                state.restore_settled(token);
+                self.restore_acked.remove(&token);
+                settled = true;
+            } else {
+                next = Some(next.map_or(due, |other| other.min(due)));
+            }
+        }
+        (next, settled)
     }
 
     /// A refused visibility submission: a closed runner is a disconnect.
@@ -1752,6 +1978,13 @@ impl Engine {
         snapshot.admission = admission.clone();
         if let Some(visibility) = &self.visibility {
             snapshot.hidden_apps = visibility.owned();
+        }
+        let now = self.clock.now();
+        for entry in &mut snapshot.parking {
+            entry.since = self
+                .park_since
+                .get(&entry.application)
+                .map(|since| now.saturating_duration_since(*since));
         }
         if let Some(animation) = &self.animation {
             let now = self.clock.now();

@@ -182,6 +182,8 @@ impl FrameControl {
             // A write already sent cannot be undone; nothing else to do.
             let _ = issuance.cancel();
         }
+        drop(ledger);
+        self.shared.idle.notify_all();
     }
 
     /// Whether `plan_sequence` is the latest plan of `window`.
@@ -382,6 +384,66 @@ impl FrameControl {
             },
             cancel,
         )
+    }
+
+    /// Waits until no write of `application`'s windows is queued or running,
+    /// `timeout` elapses or `cancel` fires. `true` when none is left.
+    ///
+    /// A focus unhide waits here for a parked window's restore (forced-visible
+    /// parking): the restore lands while the application is still hidden.
+    #[must_use]
+    pub fn wait_idle(
+        &self,
+        application: stache_macos::ApplicationId,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> bool {
+        self.wait_until_idle(|window| window.application() == application, timeout, cancel)
+    }
+
+    /// Waits until no write of `windows` is queued or running, `timeout`
+    /// elapses or `cancel` fires. `true` when none is left.
+    ///
+    /// The stop restore of parked windows waits here before the seal.
+    #[must_use]
+    pub fn wait_windows_idle(
+        &self,
+        windows: &[WindowInstance],
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> bool {
+        self.wait_until_idle(|window| windows.contains(window), timeout, cancel)
+    }
+
+    fn wait_until_idle(
+        &self,
+        busy: impl Fn(&WindowInstance) -> bool,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+        let shared = Arc::clone(&self.shared);
+        let _wake = cancel.on_cancel(Arc::new(move || {
+            let _held = shared.ledger.lock().unwrap_or_else(PoisonError::into_inner);
+            shared.idle.notify_all();
+        }));
+        let mut ledger = self.ledger();
+        loop {
+            if !ledger.latest.keys().any(&busy) {
+                return true;
+            }
+            let remaining =
+                deadline.map_or(DRAIN_QUANTUM, |d| d.saturating_duration_since(Instant::now()));
+            if remaining.is_zero() || cancel.is_cancelled() {
+                return false;
+            }
+            ledger = self
+                .shared
+                .idle
+                .wait_timeout(ledger, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 
     /// Waits until nothing is outstanding, `timeout` elapses or `cancel` fires.

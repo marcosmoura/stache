@@ -308,6 +308,8 @@ fn begin(state: &mut TilingState, index: usize, start: Start, fx: &mut Vec<Effec
     // gesture starts at the frame it had before the user moved it.
     let windows: Vec<DragWindow> = intents::tiled(state, index)
         .into_iter()
+        // A restoring window is not captured: its frames are not the user's.
+        .filter(|token| !state.parking.isolated(token))
         .filter_map(|token| {
             let observed = state.windows.get(&token)?.observed.frame;
             let original = match start.moved {
@@ -421,7 +423,12 @@ pub(super) fn observe(
         }
         return;
     }
-    if !held || !state.frames.enabled || state.config.is_none() || state.no_screens {
+    if !held
+        || !state.frames.enabled
+        || state.config.is_none()
+        || state.no_screens
+        || state.parking.isolated(&token)
+    {
         return;
     }
     let Some(index) = state

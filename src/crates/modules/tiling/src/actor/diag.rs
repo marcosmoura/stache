@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use stache_macos::applications::LifecycleKind;
-use stache_macos::windows::{IssuedKind, WindowActionOutcome};
+use stache_macos::windows::{IssuedKind, WindowActionOutcome, WindowInstance};
 use stache_macos::{ApplicationId, DisplayId};
 use stache_sdk::ScopedLogger;
 
@@ -512,6 +512,55 @@ impl Diag {
              application without windows can host); it stays, retried at the next switch",
             self.origin.stamp(),
             label(state, application)
+        ));
+    }
+
+    /// Logs one parking step (debug): `park <app>: <n> windows (<trigger>)`
+    /// and `restore <app>: <n> windows (<cause>)`, one line per application.
+    pub fn parking(&self, state: &TilingState, changes: &crate::parking::ParkChanges) {
+        let Some(logger) = &self.logger else { return };
+        let mut parks: BTreeMap<ApplicationId, usize> = BTreeMap::new();
+        for token in &changes.parked {
+            *parks.entry(token.application()).or_default() += 1;
+        }
+        for (application, count) in parks {
+            let trigger = state
+                .parking()
+                .triggers
+                .get(&application)
+                .map_or("forced", |trigger| trigger.as_str());
+            logger.debug(format!(
+                "{} tiling: park {}: {count} windows ({trigger})",
+                self.origin.stamp(),
+                label(state, application)
+            ));
+        }
+        let mut restores: BTreeMap<(ApplicationId, &'static str), usize> = BTreeMap::new();
+        for (token, cause) in &changes.released {
+            let cause = match cause {
+                crate::state::ReleaseCause::Hidden => "hidden again",
+                crate::state::ReleaseCause::Revealed => "workspace revealed",
+                crate::state::ReleaseCause::Ineligible => "window ineligible",
+                crate::state::ReleaseCause::Stopped => "tiling stops",
+            };
+            *restores.entry((token.application(), cause)).or_default() += 1;
+        }
+        for ((application, cause), count) in restores {
+            logger.debug(format!(
+                "{} tiling: restore {}: {count} windows ({cause})",
+                self.origin.stamp(),
+                label(state, application)
+            ));
+        }
+    }
+
+    /// Logs a park or restore write that failed after its retry (debug).
+    pub fn park_failed(&self, state: &TilingState, window: WindowInstance, reason: &str) {
+        let Some(logger) = &self.logger else { return };
+        logger.debug(format!(
+            "{} tiling: park failed {}: {window:?} ({reason})",
+            self.origin.stamp(),
+            label(state, window.application())
         ));
     }
 
