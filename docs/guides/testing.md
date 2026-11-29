@@ -884,7 +884,7 @@ in the teardown outcome, while an unchanged `dispatch` may still return OS statu
   test the guard.
 
 This procedure claims no gate as passed; each run's evidence lives in the
-[part's completion notes](../specs/2026-11-03-teardown/04-verification-gates.md#gate-evidence). The orchestrator records the
+[part's completion notes](../specs/2026-11-03-teardown/04-verification-gates.md#gate-evidence). The lead records the
 per-run evidence. A pass covers that run only, and a change to terminate
 observation, budgets or stage order requires a rerun.
 

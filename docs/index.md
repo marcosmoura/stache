@@ -16,7 +16,7 @@ Read when navigating the shipped foundation and explicitly planned rewrites.
 | Measure release startup and idle                                                       | [guides/performance.md](guides/performance.md)                                                              |
 | Release artifacts, signing and draft publishing (`bun run release`, `release:publish`) | [guides/release.md](guides/release.md)                                                                      |
 | Install, upgrade, legacy removal                                                       | [guides/install.md](guides/install.md)                                                                      |
-| Specs, worktrees and agents                                                            | [workflow.md](workflow.md), [specs/README.md](specs/README.md)                                              |
+| Specs, worktrees and agents                                                            | [workflow.md](workflow.md), [specs/README.md](specs/README.md), [template](specs/TEMPLATE.md)               |
 | Foundation spec and acceptance                                                         | [spec](specs/2026-11-02-foundation/00-overview.md)                                                          |
 | Planned rewrite order                                                                  | [roadmap](roadmap.md)                                                                                       |
 | noTunes (shipped)                                                                      | [feature](features/notunes.md), [spec](specs/2026-11-03-notunes/00-overview.md)                             |

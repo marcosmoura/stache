@@ -1,0 +1,59 @@
+{
+  "$schema": "https://raw.githubusercontent.com/marcosmoura/agent-workflow/main/schema/workflow.schema.json",
+  "mainBranch": "main",
+  "roadmap": {
+    "enabled": false
+  },
+  "workers": {
+    "maxParallel": 1
+  },
+  "review": {
+    "scope": "branch"
+  },
+  "agents": {
+    "explorer": {
+      "model": "haiku"
+    },
+    "worker": {
+      "model": "sonnet",
+      "effort": "medium"
+    },
+    "reviewer": {
+      "model": "opus",
+      "effort": "high"
+    },
+    "spec-reviewer": {
+      "model": "opus",
+      "effort": "high"
+    }
+  },
+  "worktrees": {
+    "setup": ["cd {worktree} && bun install --frozen-lockfile"]
+  },
+  "checks": {
+    "gate": ["bun run lint", "bun run format:check", "bun run test"],
+    "package": {
+      "ui": ["bun run lint:ui", "bun run test:ui"],
+      "native": ["bun run lint:native", "bun run test:native"]
+    },
+    "format": "bun run format",
+    "conditional": [
+      {
+        "when": "generated schemas or IPC bindings may have changed (config types, socket or Tauri DTOs)",
+        "command": "bun run check:generated"
+      },
+      {
+        "when": "UI behaviour changed",
+        "command": "bun run test:e2e"
+      }
+    ]
+  },
+  "guard": {
+    "deny": [
+      {
+        "pattern": "\\bplaywright\\s+test\\b",
+        "reason": "the end-to-end suite is the lead's check (`bun run test:e2e`). Run `bun run test:ui` or the focused Vitest test instead."
+      }
+    ]
+  }
+}

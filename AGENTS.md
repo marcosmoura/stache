@@ -29,15 +29,13 @@ Root checks exclude build/generated/worktree inputs.
 
 ## Workflow
 
-Small changes can be done directly. Substantial work uses the orchestrator: `claude --agent orchestrator`
-or `/orchestrate` (Claude Code), the `orchestrator` agent (OpenCode) or `$orchestrate` (Codex);
-see [docs/workflow.md](docs/workflow.md). Its only subagents are `worker` and `reviewer`.
+This repository uses the agent-workflow plugin (Claude Code and OpenCode). Its settings are in
+`.agents/workflow.json`. The session the user talks to is the lead: for anything beyond a question
+or a fix of a line or two, it follows the plugin's `workflow` skill, with Stache's additions in
+[.agents/roles/lead.md](.agents/roles/lead.md). See [docs/workflow.md](docs/workflow.md).
 
 ## Hard rules
 
-- Never merge a branch with an unfinished part in `docs/specs/`.
-- When merging, always squash commits and preserve the original author.
-- After a merge into `main`, remove the branch's worktree and delete the branch.
 - Ask approval of the spec before implementing it; planned APIs are not shipped APIs.
 - Update behavior docs in the same change. Preserve archived historical instructions.
 - Never set git identity. Linked-worktree prepare must not change shared hook configuration.
