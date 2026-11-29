@@ -20,7 +20,7 @@ use stache_macos::{ApplicationId, DisplayId, DisplayLayout};
 
 use super::{
     AppInfo, AppRecord, Cause, CompletionResult, DesiredWindow, Effect, FOCUS_HISTORY_CAPACITY,
-    FocusState, Health, HealthFault, Input, LifeSign, MAX_FULLSCREEN_RECHECKS,
+    FocusNotice, FocusState, Health, HealthFault, Input, LifeSign, MAX_FULLSCREEN_RECHECKS,
     MAX_PENDING_REVIVALS, MAX_TRACK_RETRIES, MAX_UNCONFIRMED_APPS, OVERLOAD_THRESHOLD,
     ObservedWindow, Scan, Scope, ScreenState, Stamp, TOMBSTONE_CAPACITY, TRACK_CHUNK, TilingState,
     WORKSPACE_HISTORY_CAPACITY, WindowState, WorkspaceId, drag, frames, intents, slots, tab_sync,
@@ -714,17 +714,23 @@ fn window_change(
         | WindowChange::Moved
         | WindowChange::Resized
             if state.windows.get(&token).is_some_and(|window| window.suspended) => {}
-        WindowChange::Focused => {
-            if state.windows.contains_key(&token) {
+        WindowChange::Focused => match state.focus_notice(token) {
+            FocusNotice::Followed => {
                 follow_focus(state, token);
                 reconcile_tabs(state, stamp, token, fx);
-            } else if !state.excluded.contains_key(&token) && !state.tombstones.contains(&token) {
+            }
+            // A focus change inside an application in the background is its
+            // own choice, not the user's: nothing switches. Its activation's
+            // focus read decides.
+            FocusNotice::Background => reconcile_tabs(state, stamp, token, fx),
+            FocusNotice::Adopting => {
                 // A focus for a window never seen: adopt it by reading it.
                 state.diagnostics.unknown_focus += 1;
                 buffer_focus(state, token);
                 fx.push(Effect::Snapshot { stamp, window: token });
             }
-        }
+            FocusNotice::Ignored => {}
+        },
         WindowChange::TitleChanged => {
             if state.windows.contains_key(&token) || state.excluded.contains_key(&token) {
                 fx.push(Effect::Snapshot { stamp, window: token });
@@ -1012,7 +1018,9 @@ pub(super) fn adopted_focus(state: &mut TilingState, token: WindowInstance) {
     let fresh = buffered.is_some_and(|(held, at)| {
         held == token && state.sequence.saturating_sub(at) <= super::PENDING_FOCUS_LIFE
     });
-    if fresh {
+    // Reported by an application in the background, the focus is not the
+    // user's: nothing switches; its activation's focus read decides.
+    if fresh && state.follows_focus_of(application) {
         on_focused(state, token);
     } else if state.active_application == Some(application) {
         state.pending_focus.reads.insert(application);

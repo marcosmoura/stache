@@ -14,7 +14,7 @@ use stache_macos::{ApplicationId, DisplayId};
 use stache_sdk::ScopedLogger;
 
 use crate::logclock::LogOrigin;
-use crate::state::{CompletionResult, Input, NoFrameReason, Phase, TilingState};
+use crate::state::{CompletionResult, FocusNotice, Input, NoFrameReason, Phase, TilingState};
 use crate::visibility::Planned;
 
 /// What the actor last reported, so only changes are logged.
@@ -111,13 +111,16 @@ impl Diag {
                     self.origin.stamp()
                 ));
             }
-            Input::Window(event) => {
-                if let stache_macos::windows::WindowEventKind::EnhancedUi { application, note } =
-                    &event.kind
-                {
+            Input::Window(event) => match &event.kind {
+                stache_macos::windows::WindowEventKind::EnhancedUi { application, note } => {
                     self.enhanced_ui(state, *application, *note);
                 }
-            }
+                stache_macos::windows::WindowEventKind::Window {
+                    window,
+                    change: stache_macos::windows::WindowChange::Focused,
+                } => self.focus_notice(state, logger, *window),
+                _ => {}
+            },
             Input::Activated(application) => {
                 logger.debug(format!(
                     "{} tiling: activated {}",
@@ -130,6 +133,31 @@ impl Diag {
             }
             _ => {}
         }
+    }
+
+    /// Logs a window focus notice (debug) and what it does: followed, not
+    /// followed (an application in the background), read for adoption, or
+    /// ignored.
+    fn focus_notice(
+        &self,
+        state: &TilingState,
+        logger: &ScopedLogger,
+        window: stache_macos::windows::WindowInstance,
+    ) {
+        let what = match state.focus_notice(window) {
+            FocusNotice::Followed => "followed",
+            FocusNotice::Background => "background, not followed",
+            FocusNotice::Adopting if state.follows_focus_of(window.application()) => {
+                "unknown window, read to adopt"
+            }
+            FocusNotice::Adopting => "unknown window, read to adopt (background)",
+            FocusNotice::Ignored => "ignored",
+        };
+        logger.debug(format!(
+            "{} tiling: focus notice {} {window:?}: {what}",
+            self.origin.stamp(),
+            label(state, window.application())
+        ));
     }
 
     /// Logs displays that stopped or resumed producing frames.
@@ -568,6 +596,41 @@ mod tests {
                 .any(|line| line == "info tiling: A (com.a) terminated while excluded")
         );
         assert!(!lines.iter().any(|line| line.contains("recovered")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_focus_notice_names_whether_it_was_followed_or_background() {
+        use stache_macos::windows::WindowChange;
+        let mut feed = Feed::new(1);
+        let apps = [info(1, "com.a", "A"), info(2, "com.b", "B")];
+        let mut state = ready("", &apps, &mut feed);
+        let a = feed.token(1, 1);
+        let b = feed.token(2, 1);
+        for (token, title, cg) in [(a, "a", 1), (b, "b", 2)] {
+            state = step(state, feed.created(token, title, cg)).0;
+        }
+        state = step(state, Input::Activated(app(1))).0;
+        let (diag, lines) = diag();
+        let fresh = feed.token(2, 2);
+        for token in [a, b, fresh] {
+            let input = feed.change(token, WindowChange::Focused);
+            diag.input(&state, &input);
+            state = step(state, input).0;
+        }
+        let lines = lines.0.lock().expect("lines").clone();
+        let expected = [
+            format!("tiling: focus notice A (com.a) {a:?}: followed"),
+            format!("tiling: focus notice B (com.b) {b:?}: background, not followed"),
+            format!(
+                "tiling: focus notice B (com.b) {fresh:?}: unknown window, read to adopt \
+                 (background)"
+            ),
+        ];
+        for line in expected {
+            let found =
+                lines.iter().any(|held| held.starts_with("debug ") && held.ends_with(&line));
+            assert!(found, "{line} in {lines:?}");
+        }
     }
 
     #[test]

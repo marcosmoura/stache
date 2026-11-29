@@ -1045,6 +1045,23 @@ impl PendingFocus {
     }
 }
 
+/// What a window focus notice does (decided by the transition, named by the
+/// debug log).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusNotice {
+    /// A tracked window of the frontmost application (or with no known
+    /// frontmost application): the focus and its workspace follow it.
+    Followed,
+    /// A tracked window of an application in the background: its own choice,
+    /// not the user's. Nothing switches; the activation's focus read decides.
+    Background,
+    /// A window not tracked yet: it is read and adopted; on adoption it is
+    /// followed by the same rule (never for an application in the background).
+    Adopting,
+    /// A suspended, excluded or destroyed window: nothing happens.
+    Ignored,
+}
+
 /// Transitions a buffered focus notification stays valid for.
 pub const PENDING_FOCUS_LIFE: u64 = 256;
 /// Upper bound on buffered notifications.
@@ -1211,6 +1228,28 @@ impl TilingState {
     #[must_use]
     pub fn enhanced_ui(&self, application: ApplicationId) -> Option<&EnhancedUiStats> {
         self.enhanced_ui.get(&application)
+    }
+
+    /// Whether a focus `application` reports is the user's: it is frontmost,
+    /// or the frontmost application is not known (then nothing tells a
+    /// background focus apart, and the focus is followed as it always was).
+    #[must_use]
+    pub fn follows_focus_of(&self, application: ApplicationId) -> bool {
+        self.active_application.is_none_or(|active| active == application)
+    }
+
+    /// What a window focus notice for `token` does in the current state.
+    #[must_use]
+    pub fn focus_notice(&self, token: WindowInstance) -> FocusNotice {
+        match self.windows.get(&token) {
+            Some(window) if window.suspended => FocusNotice::Ignored,
+            Some(_) if self.follows_focus_of(token.application()) => FocusNotice::Followed,
+            Some(_) => FocusNotice::Background,
+            None if self.excluded.contains_key(&token) || self.tombstones.contains(&token) => {
+                FocusNotice::Ignored
+            }
+            None => FocusNotice::Adopting,
+        }
     }
 
     /// Declares whether the backend reads native tab groups. Without reads

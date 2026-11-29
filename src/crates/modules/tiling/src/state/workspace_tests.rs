@@ -2176,3 +2176,100 @@ fn an_unmanaged_activation_sets_the_mark_without_a_reread() {
     assert_eq!(world.state.pending_focus.reread, None);
     assert_eq!(focus_reads(&world.send(Input::RereadFocus(browser)), browser), 0);
 }
+
+// ------------------------------------------------------- background focus
+
+/// Terminal is frontmost on `term`; the browser, in the background on hidden
+/// `files`, reports a focus change of its own (Finder unhiding itself after
+/// Empty Trash). Nothing switches. Its activation does not switch either: the
+/// focus read's answer does (also the Cmd-Tab case where the focus notice
+/// arrives before the activation notice).
+#[test]
+fn a_background_focus_never_switches_and_the_activation_read_decides() {
+    let (mut world, term, files) = dialog_world();
+    let browser = files.application();
+    let before = world.requirement();
+    world.focus(files);
+    assert!(world.ws("term").visible && !world.ws("files").visible);
+    assert_eq!(world.state.focus.window, Some(term));
+    assert_eq!(world.state.focus.workspace, Some(world.ws("term").id));
+    assert_eq!(world.requirement(), before, "no visibility change");
+
+    let effects = world.send(Input::Activated(browser));
+    assert_eq!(focus_reads(&effects, browser), 1);
+    assert!(
+        world.ws("term").visible && !world.ws("files").visible,
+        "no switch before the read answers"
+    );
+    assert_eq!(world.state.focus.window, Some(term));
+    focus_read(&mut world, browser, FocusOutcome::Resolved(files));
+    assert!(world.ws("files").visible && !world.ws("term").visible);
+    assert_eq!(world.state.focus.window, Some(files));
+}
+
+/// The Finder Empty Trash case again: a stale background focus of its browser
+/// window, then an activation for the confirmation dialog. Nothing switches
+/// and the unmanaged mark is set.
+#[test]
+fn a_stale_background_focus_never_switches_an_activation_for_a_dialog() {
+    let (mut world, term, files) = dialog_world();
+    let browser = files.application();
+    world.focus(files);
+    world.send(Input::Activated(browser));
+    assert!(world.ws("term").visible && !world.ws("files").visible);
+    focus_read(&mut world, browser, FocusOutcome::Unmanaged);
+    assert!(world.ws("term").visible && !world.ws("files").visible);
+    assert_eq!(world.state.focus.window, Some(term));
+    assert_eq!(world.state.pending_focus.unmanaged, Some(browser));
+}
+
+#[test]
+fn the_frontmost_application_moving_focus_between_its_windows_is_followed() {
+    let mut world = World::new(
+        Some(serde_json::json!({"workspaces": [
+            {"name": "term", "rules": [{"title": "shell"}]},
+            {"name": "files", "rules": [{"title": "logs"}]},
+        ]})),
+        false,
+    );
+    world.enable();
+    let shell = world.add(3, 1, "shell", 0.0);
+    let logs = world.add(3, 2, "logs", 0.0);
+    world.focus(shell);
+    world.send(Input::Activated(shell.application()));
+    assert!(world.ws("term").visible);
+    world.focus(logs);
+    assert!(world.ws("files").visible && !world.ws("term").visible);
+    assert_eq!(world.state.focus.window, Some(logs));
+}
+
+/// A background focus of a window not tracked yet is read and adopted, and
+/// does not switch on adoption; the activation's read decides.
+#[test]
+fn an_adopted_background_focus_is_not_followed() {
+    let (mut world, term, _) = dialog_world();
+    let fresh = world.feed.token(2, 2);
+    world.focus(fresh);
+    world.add(2, 2, "browser 2", 900.0);
+    assert!(world.ws("term").visible && !world.ws("files").visible);
+    assert_eq!(world.state.focus.window, Some(term));
+    world.send(Input::Activated(fresh.application()));
+    assert!(world.ws("term").visible, "no switch before the read answers");
+    focus_read(&mut world, fresh.application(), FocusOutcome::Resolved(fresh));
+    assert!(world.ws("files").visible);
+    assert_eq!(world.state.focus.window, Some(fresh));
+}
+
+/// With no frontmost application known, a focus is followed as before.
+#[test]
+fn a_focus_without_a_known_frontmost_application_is_followed() {
+    let (mut world, _, files) = dialog_world();
+    world.send(Input::Lifecycle {
+        kind: LifecycleKind::Terminated,
+        info: info(3, "com.term", "Terminal"),
+    });
+    assert_eq!(world.state.active_application, None);
+    world.focus(files);
+    assert!(world.ws("files").visible);
+    assert_eq!(world.state.focus.window, Some(files));
+}
