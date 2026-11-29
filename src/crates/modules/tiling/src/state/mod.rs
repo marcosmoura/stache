@@ -57,6 +57,8 @@ mod inactive_tests;
 #[cfg(test)]
 mod minimum_tests;
 #[cfg(test)]
+mod revival_tests;
+#[cfg(test)]
 mod tab_tests;
 #[cfg(test)]
 mod tests;
@@ -950,6 +952,38 @@ pub struct Startup {
     pub truncated: BTreeSet<ApplicationId>,
     /// The application list was received at least once.
     pub listed: bool,
+    /// Sign-of-life retries since the shell last looked, for the debug log
+    /// (bounded by [`MAX_PENDING_REVIVALS`]).
+    pub revived: Vec<(ApplicationId, LifeSign)>,
+}
+
+/// The most sign-of-life retries remembered for the log between two shell turns.
+pub const MAX_PENDING_REVIVALS: usize = 64;
+
+/// A sign that an application whose track failed transiently is alive again:
+/// it gets one more attempt (see `transition::sign_of_life`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LifeSign {
+    /// The application's hidden lifecycle notice.
+    Hidden,
+    /// The application's unhidden lifecycle notice.
+    Unhidden,
+    /// An accessibility notification from the application (its observer stays
+    /// registered when only its window listing failed).
+    Accessibility,
+    /// A real display layout change.
+    DisplayChange,
+}
+
+impl std::fmt::Display for LifeSign {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Hidden => "hidden notice",
+            Self::Unhidden => "unhidden notice",
+            Self::Accessibility => "accessibility notification",
+            Self::DisplayChange => "display change",
+        })
+    }
 }
 
 /// Focus notifications and reads that wait for a window to be adopted. Bounded:
@@ -1101,6 +1135,11 @@ impl TilingState {
 
     /// Takes what the last transition asked of the shell's clock.
     pub fn take_tab_outbox(&mut self) -> TabOutbox { std::mem::take(&mut self.tab_outbox) }
+
+    /// Takes the sign-of-life retries of the last transitions, for the log.
+    pub fn take_revived(&mut self) -> Vec<(ApplicationId, LifeSign)> {
+        std::mem::take(&mut self.startup.revived)
+    }
 
     /// Layout eligibility flags of a window. A window whose application the
     /// runtime hid is not `hidden` here: it keeps its slot (it is shown again

@@ -1182,8 +1182,8 @@ impl Engine {
     /// Retries the applications whose track failed for a plausibly transient
     /// reason (typically one that is still launching), on the
     /// [`TRACK_RETRY_BACKOFF`] schedule, and returns when the next retry is due.
-    /// The backoff is bounded; later attempts remain the activation and
-    /// relaunch retries of the state.
+    /// The backoff is bounded; later attempts remain the activation, relaunch
+    /// and sign-of-life retries of the state.
     fn fire_track_retries(&mut self, now: Instant) -> Option<Instant> {
         let state = self.state.as_ref()?;
         self.track_retry.retain(|application, entry| {
@@ -1437,6 +1437,9 @@ impl Engine {
         self.diag.effects(&state, &effects);
         let outbox = state.take_tab_outbox();
         self.note_tab_outbox(&state, outbox, now);
+        for (application, sign) in state.take_revived() {
+            self.diag.revived(&state, application, sign);
+        }
         // The transition may be the one that read an application visible again
         // (its shown observation): it stops being ours now, not at the next
         // input, so the border of a window nothing else will touch (a floating

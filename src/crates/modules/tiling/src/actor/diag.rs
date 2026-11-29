@@ -442,11 +442,29 @@ impl Diag {
     }
 
     /// Logs that the time-based track retries ran out (warn): the application
-    /// is left to the activation and relaunch retries.
+    /// is left to the activation, relaunch and sign-of-life retries.
     pub fn track_gave_up(&self, state: &TilingState, application: ApplicationId, retries: u8) {
         let Some(logger) = &self.logger else { return };
         logger.warn(format!(
-            "tiling: {} still not trackable after {retries} timed retries; waiting for activation",
+            "tiling: {} still not trackable after {retries} timed retries; waiting for a sign of \
+             life (activation, launch, hide or unhide, an accessibility notification or a display \
+             change)",
+            label(state, application)
+        ));
+    }
+
+    /// Logs a failed application retried because it showed a sign of life
+    /// (debug).
+    pub fn revived(
+        &self,
+        state: &TilingState,
+        application: ApplicationId,
+        sign: crate::state::LifeSign,
+    ) {
+        let Some(logger) = &self.logger else { return };
+        logger.debug(format!(
+            "{} tiling: {} showed a sign of life ({sign}); retrying its track",
+            self.origin.stamp(),
             label(state, application)
         ));
     }

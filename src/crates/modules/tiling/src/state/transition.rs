@@ -20,10 +20,10 @@ use stache_macos::{ApplicationId, DisplayId, DisplayLayout};
 
 use super::{
     AppInfo, AppRecord, Cause, CompletionResult, DesiredWindow, Effect, FOCUS_HISTORY_CAPACITY,
-    FocusState, Health, HealthFault, Input, MAX_FULLSCREEN_RECHECKS, MAX_TRACK_RETRIES,
-    MAX_UNCONFIRMED_APPS, OVERLOAD_THRESHOLD, ObservedWindow, Scan, Scope, ScreenState, Stamp,
-    TOMBSTONE_CAPACITY, TRACK_CHUNK, TilingState, WORKSPACE_HISTORY_CAPACITY, WindowState,
-    WorkspaceId, drag, frames, intents, slots, tab_sync,
+    FocusState, Health, HealthFault, Input, LifeSign, MAX_FULLSCREEN_RECHECKS,
+    MAX_PENDING_REVIVALS, MAX_TRACK_RETRIES, MAX_UNCONFIRMED_APPS, OVERLOAD_THRESHOLD,
+    ObservedWindow, Scan, Scope, ScreenState, Stamp, TOMBSTONE_CAPACITY, TRACK_CHUNK, TilingState,
+    WORKSPACE_HISTORY_CAPACITY, WindowState, WorkspaceId, drag, frames, intents, slots, tab_sync,
 };
 use crate::config::TilingConfig;
 use crate::geometry::Rect;
@@ -288,6 +288,28 @@ fn retry_transient(state: &mut TilingState, application: ApplicationId) {
     requeue(state, application);
 }
 
+/// A failed application showed a sign of life: it gets one more attempt. Only
+/// for a failure that is plausibly transient (never missing permission), not
+/// while an attempt is queued or in flight (a burst of signs is one retry), and
+/// without spending [`MAX_TRACK_RETRIES`]: signs are events, never a timer, so
+/// an application that stays silent is never retried by this path.
+fn sign_of_life(state: &mut TilingState, application: ApplicationId, sign: LifeSign) {
+    if !state.startup.failed.contains(&application)
+        || !state.startup.transient.contains(&application)
+        || state.startup.awaiting.contains(&application)
+        || state.startup.pending.iter().any(|info| info.application == application)
+        || state.reconcile.inflight.contains(&application)
+        || state.reconcile.unconfirmed.contains(&application)
+        || state.apps.get(&application).is_none_or(|record| record.skipped)
+    {
+        return;
+    }
+    requeue(state, application);
+    if state.startup.revived.len() < MAX_PENDING_REVIVALS {
+        state.startup.revived.push((application, sign));
+    }
+}
+
 /// Queues the tracking (or the refresh, once tracked) of a failed application.
 fn requeue(state: &mut TilingState, application: ApplicationId) {
     let Some(record) = state.apps.get(&application) else {
@@ -339,8 +361,14 @@ fn lifecycle(state: &mut TilingState, kind: LifecycleKind, info: AppInfo, fx: &m
             // after it, however many arrive meanwhile.
             request_listing(state, fx);
         }
-        LifecycleKind::Hidden => set_app_hidden(state, application, true),
-        LifecycleKind::Unhidden => set_app_hidden(state, application, false),
+        LifecycleKind::Hidden => {
+            set_app_hidden(state, application, true);
+            sign_of_life(state, application, LifeSign::Hidden);
+        }
+        LifecycleKind::Unhidden => {
+            set_app_hidden(state, application, false);
+            sign_of_life(state, application, LifeSign::Unhidden);
+        }
         LifecycleKind::SpaceChanged => space_changed(state, fx),
     }
 }
@@ -539,6 +567,9 @@ fn window_event(state: &mut TilingState, event: WindowEvent, fx: &mut Vec<Effect
         return;
     }
     state.last_event_sequence = state.last_event_sequence.max(event.sequence);
+    if let Some(application) = notified_application(&event.kind) {
+        sign_of_life(state, application, LifeSign::Accessibility);
+    }
     match event.kind {
         WindowEventKind::Snapshot { snapshot, origin } => {
             if state.windows.contains_key(&snapshot.window) {
@@ -612,6 +643,27 @@ fn window_event(state: &mut TilingState, event: WindowEvent, fx: &mut Vec<Effect
         WindowEventKind::EnhancedUi { application, note } => {
             state.enhanced_ui.entry(application).or_default().record(note);
         }
+    }
+}
+
+/// The application an accessibility notification came from. Only an
+/// application whose observer is registered sends one: a failed track leaves
+/// none, an aborted listing keeps it. Listing results (a listed snapshot, a
+/// suspension found by a listing, the end of a listing) are not notifications.
+const fn notified_application(kind: &WindowEventKind) -> Option<ApplicationId> {
+    match kind {
+        WindowEventKind::Window {
+            change: WindowChange::Suspended,
+            ..
+        }
+        | WindowEventKind::Snapshot {
+            origin: SnapshotOrigin::Enumeration,
+            ..
+        } => None,
+        WindowEventKind::Window { window, .. } => Some(window.application()),
+        WindowEventKind::Snapshot { snapshot, .. } => Some(snapshot.window.application()),
+        WindowEventKind::Application { application, .. } => Some(*application),
+        _ => None,
     }
 }
 
@@ -1881,6 +1933,12 @@ fn apply_displays(state: &mut TilingState, layout: &DisplayLayout) {
         // application again (coalesced in the unconfirmed set).
         let tracked: Vec<ApplicationId> =
             state.apps.iter().filter(|(_, r)| r.tracked).map(|(app, _)| *app).collect();
+        // An application that failed transiently is tried again with them
+        // (first, so a tracked one whose listing aborted is logged as such).
+        let failed: Vec<ApplicationId> = state.startup.failed.iter().copied().collect();
+        for application in failed {
+            sign_of_life(state, application, LifeSign::DisplayChange);
+        }
         for application in tracked {
             mark(state, Scope::App(application), Cause::DisplayChanged);
         }

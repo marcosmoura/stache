@@ -3888,6 +3888,10 @@ fn an_empty_workspace_without_a_desktop_host_is_inactive_until_finder_closes_its
 fn a_window_on_another_display_makes_an_empty_workspace_reachable() {
     let mut desk = Desktop::boot_with(Delivery::Immediate, GHOSTTY, true, false);
     desk.last_app_kept = true;
+    // Zoom stays failed (it could host the desktop otherwise): the display
+    // change is a sign of life that retries it.
+    let zoom = desk.ids[ZOOM];
+    desk.rig.backend.script_track_for(zoom, TrackOutcome::Unacknowledged);
     desk.two_displays();
     desk.reload(2, nine_workspaces("secondary"));
     finder_window(&mut desk);
