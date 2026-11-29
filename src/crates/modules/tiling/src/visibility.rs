@@ -320,6 +320,11 @@ struct Entry {
     hide_inflight: bool,
     unhide_inflight: bool,
     unhide_sent: bool,
+    /// An unhide of ours was sent or may have been (uncertain) and may still
+    /// land, also after its confirmation wait ran out: its late shown notice
+    /// is ours, not an external show. Held until the first shown or hidden
+    /// observation, or a newer request.
+    unhide_possible: bool,
     hidden_seen: bool,
     shown_seen: bool,
     unhide_failures: u8,
@@ -348,6 +353,7 @@ impl Entry {
             hide_inflight: true,
             unhide_inflight: false,
             unhide_sent: false,
+            unhide_possible: false,
             hidden_seen: false,
             shown_seen: false,
             unhide_failures: 0,
@@ -361,7 +367,9 @@ impl Entry {
         }
     }
 
-    const fn ours_unhiding(&self) -> bool { self.unhide_inflight || self.unhide_sent }
+    const fn ours_unhiding(&self) -> bool {
+        self.unhide_inflight || self.unhide_sent || self.unhide_possible
+    }
 
     /// Our hide landed: an earlier attempt's uncertainty or abandon no longer
     /// describes the application.
@@ -395,7 +403,10 @@ pub enum UnhideEvidence {
     Sent,
     /// The exact instance is gone or was replaced.
     Gone,
-    /// The request failed or its result is unknown.
+    /// The request may have been sent and its result is unknown (an uncertain
+    /// write without a readback that decides): it may still land.
+    Possible(String),
+    /// The request failed.
     Failed(String),
 }
 
@@ -543,6 +554,7 @@ impl Ledger {
                         let since = *entry.wait_since.get_or_insert(now);
                         if now.saturating_duration_since(since) >= CONFIRMATION_TIMEOUT {
                             // The shown observation never came: allow another try.
+                            // The unhide may still land late (`unhide_possible`).
                             entry.unhide_sent = false;
                             entry.wait_since = None;
                             entry.unhide_failures = entry.unhide_failures.saturating_add(1);
@@ -833,6 +845,9 @@ impl Ledger {
             return;
         };
         entry.hide_inflight = false;
+        // A newer request replaces an earlier possible unhide (while in
+        // flight, its own mark attributes a show).
+        entry.unhide_possible = false;
         let (hidden_seen, shown_seen) = (entry.hidden_seen, entry.shown_seen);
         entry.hidden_seen = false;
         entry.shown_seen = false;
@@ -876,12 +891,24 @@ impl Ledger {
             return;
         };
         entry.unhide_inflight = false;
+        // This newer request replaces an earlier possible unhide.
+        entry.unhide_possible = false;
         match evidence {
             UnhideEvidence::Shown | UnhideEvidence::Gone => {
                 self.entries.remove(&application);
                 self.released += 1;
             }
-            UnhideEvidence::Sent => entry.unhide_sent = true,
+            UnhideEvidence::Sent => {
+                entry.unhide_sent = true;
+                entry.unhide_possible = true;
+            }
+            UnhideEvidence::Possible(reason) => {
+                // Like a possible hide: waited on as sent, with its reason, and
+                // its late shown notice stays ours.
+                entry.unhide_sent = true;
+                entry.unhide_possible = true;
+                entry.reason = Some(reason);
+            }
             UnhideEvidence::Failed(reason) => {
                 entry.unhide_failures = entry.unhide_failures.saturating_add(1);
                 entry.reason = Some(reason);
@@ -900,6 +927,9 @@ impl Ledger {
             }
             Observation::Hidden => {
                 if let Some(entry) = self.entries.get_mut(&application) {
+                    // Hidden after all: an uncertain unhide no longer explains
+                    // a later show.
+                    entry.unhide_possible = false;
                     if entry.hide_inflight {
                         entry.hidden_seen = true;
                     } else if matches!(
@@ -931,6 +961,14 @@ impl Ledger {
             return;
         }
         let ours = entry.ours_unhiding();
+        if entry.unhide_possible {
+            self.note(format!(
+                "{application:?}: shown by our uncertain unhide landing late; released"
+            ));
+        }
+        let Some(entry) = self.entries.get_mut(&application) else {
+            return;
+        };
         match entry.ownership {
             Ownership::Confirmed => {
                 self.entries.remove(&application);
@@ -983,7 +1021,8 @@ impl Ledger {
                     self.released += 1;
                 }
             }
-            UnhideEvidence::Failed(reason) => {
+            // A restore holds an uncertain unhide to its readback: still owed.
+            UnhideEvidence::Possible(reason) | UnhideEvidence::Failed(reason) => {
                 if let Some(entry) = self.entries.get_mut(&application) {
                     entry.unhide_failures = entry.unhide_failures.saturating_add(1);
                     entry.reason = Some(reason);
@@ -1023,6 +1062,11 @@ impl Ledger {
         }
         self.entries.insert(application, entry);
     }
+
+    /// Test view of the noted diagnostics, oldest first.
+    #[cfg(test)]
+    #[must_use]
+    pub fn diagnostics(&self) -> Vec<String> { self.log.iter().cloned().collect() }
 
     /// Whether `application` is suppressed after an external show.
     #[must_use]
@@ -1543,6 +1587,9 @@ impl VisibilityControl {
                 Report::Unhide(app, UnhideEvidence::Failed(why)) => {
                     (true, format!("unhide of {app:?} failed: {why}"))
                 }
+                Report::Unhide(app, UnhideEvidence::Possible(why)) => {
+                    (false, format!("unhide of {app:?} uncertain: {why}"))
+                }
                 Report::Unhide(app, evidence) => {
                     (false, format!("unhide of {app:?}: {evidence:?}"))
                 }
@@ -2035,7 +2082,7 @@ impl VisibilityControl {
             VisibilityOutcome::Requested => UnhideEvidence::Sent,
             VisibilityOutcome::Stale => UnhideEvidence::Gone,
             VisibilityOutcome::Uncertain(error) => {
-                UnhideEvidence::Failed(format!("unhide not acknowledged: {error}"))
+                UnhideEvidence::Possible(format!("unhide not acknowledged: {error}"))
             }
             other => UnhideEvidence::Failed(format!("{other:?}")),
         };
@@ -2070,6 +2117,18 @@ impl VisibilityControl {
                 } else {
                     UnhideEvidence::Sent
                 }
+            }
+            // An uncertain write may still land; only a readback that says
+            // hidden proves it did not (yet).
+            HiddenOutcome::Written {
+                kind: stache_macos::windows::IssuedKind::Uncertain,
+                status,
+                observed,
+            } if observed != stache_macos::ax::AxReading::Value(true) => UnhideEvidence::Possible(
+                format!("AXHidden fallback uncertain: {status:?}, readback {observed:?}"),
+            ),
+            HiddenOutcome::Unobserved => {
+                UnhideEvidence::Possible("AXHidden fallback not acknowledged".to_owned())
             }
             other => UnhideEvidence::Failed(format!("unhide refused; fallback {other:?}")),
         };
@@ -2182,7 +2241,8 @@ impl VisibilityControl {
         for application in candidates {
             match self.unhide_attempt(exec, application, UnhideMode::Restore) {
                 UnhideAttempt::Done(evidence) => {
-                    if !matches!(evidence, UnhideEvidence::Failed(_)) {
+                    if !matches!(evidence, UnhideEvidence::Failed(_) | UnhideEvidence::Possible(_))
+                    {
                         cleared += 1;
                     }
                     self.book().ledger.restored(application, evidence);

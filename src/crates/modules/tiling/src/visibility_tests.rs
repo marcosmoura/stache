@@ -389,6 +389,132 @@ fn normal_unhide_retries_are_capped_but_restoration_still_tries() {
     assert_eq!(ledger.restore_candidates(), vec![a]);
 }
 
+/// A confirmed hidden application with an uncertain unhide of ours reported.
+fn uncertain_unhide(ledger: &mut Ledger, a: ApplicationId) {
+    let _ = plan(ledger, vec![entry(a, false, false)]);
+    ledger.apply(Report::Hide(a, HideEvidence::Confirmed));
+    assert_eq!(plan(ledger, vec![entry(a, true, true)]), vec![Planned::Unhide(
+        a
+    )]);
+    ledger.apply(Report::Unhide(
+        a,
+        UnhideEvidence::Possible("uncertain".to_owned()),
+    ));
+}
+
+#[test]
+fn an_uncertain_unhide_is_waited_on_not_failed() {
+    let (mut ledger, a) = (Ledger::default(), app(1));
+    uncertain_unhide(&mut ledger, a);
+    assert_eq!(ledger.owned()[0].unhide_failures, 0);
+    assert_eq!(ledger.owned()[0].reason.as_deref(), Some("uncertain"));
+    assert!(
+        plan(&mut ledger, vec![entry(a, true, true)]).is_empty(),
+        "waited on like a sent unhide"
+    );
+}
+
+#[test]
+fn a_late_shown_of_an_uncertain_unhide_still_needed_is_simply_shown() {
+    let (mut ledger, a) = (Ledger::default(), app(1));
+    uncertain_unhide(&mut ledger, a);
+    ledger.observe(a, Observation::Shown);
+    assert_eq!(ledger.ownership(a), None);
+    assert!(!ledger.is_suppressed(a));
+    assert!(plan(&mut ledger, vec![entry(a, true, false)]).is_empty());
+    assert!(
+        !ledger.diagnostics().iter().any(|line| line.contains("shown outside")),
+        "{:?}",
+        ledger.diagnostics()
+    );
+}
+
+/// The live case as a pure ledger: past the confirmation wait the uncertain
+/// unhide is still ours, so its late landing is hidden again when unneeded.
+#[test]
+fn a_late_shown_of_an_uncertain_unhide_no_longer_needed_is_hidden_again() {
+    let (mut ledger, a) = (Ledger::default(), app(1));
+    uncertain_unhide(&mut ledger, a);
+    let late = base() + crate::visibility::CONFIRMATION_TIMEOUT * 4;
+    for now in [base(), late] {
+        assert!(plan_at(&mut ledger, vec![entry(a, false, true)], now).is_empty());
+    }
+    ledger.observe(a, Observation::Shown);
+    assert!(!ledger.is_suppressed(a), "our own late unhide");
+    assert!(!ledger.diagnostics().iter().any(|line| line.contains("shown outside")));
+    assert!(
+        ledger
+            .diagnostics()
+            .iter()
+            .any(|line| line.contains("uncertain unhide landing late")),
+        "{:?}",
+        ledger.diagnostics()
+    );
+    assert_eq!(plan_at(&mut ledger, vec![entry(a, false, false)], late), vec![
+        Planned::Hide(a)
+    ]);
+}
+
+/// A sent unhide never confirmed in time may also land late: the same rule.
+#[test]
+fn a_late_shown_of_an_unconfirmed_sent_unhide_is_ours() {
+    let (mut ledger, a) = (Ledger::default(), app(1));
+    let _ = plan(&mut ledger, vec![entry(a, false, false)]);
+    ledger.apply(Report::Hide(a, HideEvidence::Confirmed));
+    let _ = plan(&mut ledger, vec![entry(a, true, true)]);
+    ledger.apply(Report::Unhide(a, UnhideEvidence::Sent));
+    let late = base() + crate::visibility::CONFIRMATION_TIMEOUT * 4;
+    assert!(plan_at(&mut ledger, vec![entry(a, false, true)], late).is_empty());
+    ledger.observe(a, Observation::Shown);
+    assert!(!ledger.is_suppressed(a));
+    assert_eq!(plan_at(&mut ledger, vec![entry(a, false, false)], late), vec![
+        Planned::Hide(a)
+    ]);
+}
+
+#[test]
+fn a_user_show_with_no_request_outstanding_is_still_shown_outside() {
+    // The uncertain unhide ended with a hidden observation: nothing is ours.
+    let (mut ledger, a) = (Ledger::default(), app(1));
+    uncertain_unhide(&mut ledger, a);
+    ledger.observe(a, Observation::Hidden);
+    // Past its confirmation wait as well: neither keeps the show ours.
+    let late = base() + crate::visibility::CONFIRMATION_TIMEOUT * 4;
+    for now in [base(), late] {
+        assert!(plan_at(&mut ledger, vec![entry(a, false, true)], now).is_empty());
+    }
+    ledger.observe(a, Observation::Shown);
+    assert!(ledger.is_suppressed(a));
+    assert!(ledger.diagnostics().iter().any(|line| line.contains("shown outside")));
+    assert!(plan_at(&mut ledger, vec![entry(a, false, false)], late).is_empty());
+}
+
+#[test]
+fn a_newer_request_replaces_an_uncertain_unhide() {
+    let (mut ledger, a) = (Ledger::default(), app(1));
+    uncertain_unhide(&mut ledger, a);
+    // Still hidden past the wait: the next unhide replaces the uncertain one.
+    let late = base() + crate::visibility::CONFIRMATION_TIMEOUT * 4;
+    assert!(plan(&mut ledger, vec![entry(a, true, true)]).is_empty());
+    assert_eq!(plan_at(&mut ledger, vec![entry(a, true, true)], late), vec![
+        Planned::Unhide(a)
+    ]);
+    ledger.apply(Report::Unhide(a, UnhideEvidence::Failed("refused".to_owned())));
+    // A show now is not explained by any request of ours.
+    ledger.observe(a, Observation::Shown);
+    assert!(ledger.is_suppressed(a));
+    assert!(ledger.diagnostics().iter().any(|line| line.contains("shown outside")));
+}
+
+#[test]
+fn an_uncertain_restore_unhide_stays_owed() {
+    let (mut ledger, a) = (Ledger::default(), app(1));
+    let _ = plan(&mut ledger, vec![entry(a, false, false)]);
+    ledger.apply(Report::Hide(a, HideEvidence::Confirmed));
+    ledger.restored(a, UnhideEvidence::Possible("not acknowledged".to_owned()));
+    assert_eq!(ledger.restore_candidates(), vec![a]);
+}
+
 // ------------------------------------------------------------ control fixture
 
 /// Opens a fresh observation of the fake application backend per run and
@@ -1755,5 +1881,61 @@ fn each_visibility_send_logs_a_debug_timing_line() {
             "tiling visibility: timing A (com.a) hide fallback: fallback AXHidden Confirmed in "
         ),
         "{timing:#?}"
+    );
+}
+
+/// Seen live (Ghostty, 2026-11-29): a refused unhide's deferred `AXHidden`
+/// fallback timed out (uncertain, readback unknown) after the user had moved
+/// to another workspace, and the unhide landed seconds later. The fallback is
+/// possible, not failed (no warning), and its late shown notice is ours: not
+/// suppressed, not shown outside, hidden again by the planner.
+#[test]
+fn an_uncertain_deferred_unhide_landing_late_when_unneeded_is_hidden_again_without_a_warning() {
+    let f = Fixture::new(&["com.a"]);
+    let a = f.id(0);
+    let lines = Arc::new(Lines::default());
+    f.vis.set_logger(
+        Some(stache_sdk::ScopedLogger::new(
+            Arc::clone(&lines) as Arc<dyn stache_sdk::Logger>,
+            stache_sdk::ModuleId::new("tiling"),
+            stache_sdk::Operation::Start,
+        )),
+        crate::logclock::LogOrigin::default(),
+    );
+    hidden_and_confirmed(&f, 0);
+    assert_eq!(f.plan(vec![entry(a, true, true)]), vec![Planned::Unhide(a)]);
+    f.native.backend.refuse_visibility();
+    f.windows.script_hidden(HiddenOutcome::Written {
+        kind: IssuedKind::Uncertain,
+        status: Err(stache_macos::ax::AxError::CannotComplete),
+        observed: AxReading::Unknown(stache_macos::ax::AxError::CannotComplete),
+    });
+    assert!(!f.vis.execute_unhide(&f.exec(), a));
+    // The user moved on before the fallback ran.
+    assert!(f.plan(vec![entry(a, false, true)]).is_empty());
+    let _ = f.vis.execute_deferred_fallbacks(&f.exec());
+    assert_eq!(f.vis.outstanding(), 0);
+    let late = base() + crate::visibility::CONFIRMATION_TIMEOUT * 4;
+    assert!(
+        f.vis
+            .plan(&requirement(vec![entry(a, false, true)]), &live, true, late)
+            .is_empty()
+    );
+    f.vis.observe(a, Observation::Shown);
+    assert_eq!(f.vis.ownership(a), None);
+    assert!(
+        !f.vis.diagnostics().iter().any(|line| line.contains("shown outside")),
+        "{:?}",
+        f.vis.diagnostics()
+    );
+    assert_eq!(
+        f.vis.plan(&requirement(vec![entry(a, false, false)]), &live, true, late),
+        vec![Planned::Hide(a)]
+    );
+    let lines = lines.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert!(!lines.iter().any(|line| line.starts_with("warn")), "{lines:#?}");
+    assert!(
+        lines.iter().any(|line| line.starts_with("debug") && line.contains("uncertain")),
+        "{lines:#?}"
     );
 }
