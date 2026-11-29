@@ -1012,7 +1012,9 @@ impl Ledger {
             return;
         }
         let ours = entry.ours_unhiding();
-        if entry.unhide_possible {
+        // Late only once its confirmation wait ended (`unhide_sent` cleared);
+        // a shown notice within the wait is the plain confirmation.
+        if entry.unhide_possible && !entry.unhide_sent {
             self.note(format!(
                 "{application:?}: shown by our uncertain unhide landing late; released"
             ));

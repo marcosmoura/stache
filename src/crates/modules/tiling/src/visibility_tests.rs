@@ -513,6 +513,26 @@ fn a_late_shown_of_an_uncertain_unhide_no_longer_needed_is_hidden_again() {
     ]);
 }
 
+/// Seen live (2026-11-29): a sent unhide confirmed 12 ms later was logged as
+/// "landing late". Within the confirmation wait it is the plain
+/// confirmation: released, and no late-landing note.
+#[test]
+fn a_prompt_shown_of_a_sent_unhide_is_a_plain_confirmation() {
+    let (mut ledger, a) = (Ledger::default(), app(1));
+    let _ = plan(&mut ledger, vec![entry(a, false, false)]);
+    ledger.apply(Report::Hide(a, HideEvidence::Confirmed));
+    let _ = plan(&mut ledger, vec![entry(a, true, true)]);
+    ledger.apply(Report::Unhide(a, UnhideEvidence::Sent));
+    ledger.observe(a, Observation::Shown);
+    assert_eq!(ledger.ownership(a), None);
+    assert!(!ledger.is_suppressed(a));
+    assert!(
+        !ledger.diagnostics().iter().any(|line| line.contains("landing late")),
+        "{:?}",
+        ledger.diagnostics()
+    );
+}
+
 /// A sent unhide never confirmed in time may also land late: the same rule.
 #[test]
 fn a_late_shown_of_an_unconfirmed_sent_unhide_is_ours() {
