@@ -76,7 +76,7 @@ for (const state of ['ready', 'loading'] as const) {
       const end = page.locator('[data-zone="end"]');
       const button = end.getByRole('button');
 
-      await expect(button).toHaveText(state === 'ready' ? '18°C' : 'Loading...');
+      await expect(button).toHaveText(state === 'ready' ? '18°C (Partly cloudy)' : 'Loading...');
       await expect(button).toHaveCSS('opacity', '1');
       await page.evaluate(() => document.fonts.ready.then(() => undefined));
       await expect(end).toHaveScreenshot(`weather-${state}-${scheme}.png`);

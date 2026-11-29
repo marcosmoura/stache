@@ -128,7 +128,7 @@ test.describe('Weather', () => {
     host.answer('bar_weather', ready());
     await page.goto(PRODUCTION);
 
-    await expect(weather(page)).toHaveText('18°C');
+    await expect(weather(page)).toHaveText('18°C (Partly cloudy)');
     await expect(page.locator('[data-zone="end"] [data-item]').first()).toHaveAttribute(
       'data-item',
       'weather',
@@ -143,6 +143,56 @@ test.describe('Weather', () => {
     expect(consoleErrors).toEqual([]);
   });
 
+  test('the condition shows only while the Bar has room for it', async ({
+    page,
+    host,
+    consoleErrors,
+  }) => {
+    await page.setViewportSize({ width: 1200, height: 200 });
+    await routeNetwork(page, {
+      visualCrossing: json({ currentConditions: { feelslike: 17, icon: 'rain' } }),
+    });
+
+    const withMedia = (sequence: string, title: string): BarSnapshotOutcome_Serialize => {
+      const outcome = available(sequence);
+
+      if (outcome.kind === 'available') {
+        outcome.view.layout.center = [{ id: 'media', widget: 'media', options: {} }];
+        outcome.view.media = {
+          title,
+          artist: 'Band',
+          album: null,
+          bundleIdentifier: 'com.spotify.client',
+          mediaType: null,
+          playing: true,
+          artworkId: null,
+        };
+      }
+
+      return outcome;
+    };
+    const update = (sequence: string, title: string) =>
+      host.emitBarChanged({
+        generation: '1',
+        sequence,
+        resnapshot: false,
+        outcome: withMedia(sequence, title),
+      });
+
+    host.answerBarSnapshot(withMedia('1', 'Song'));
+    host.answer('bar_weather', ready());
+    await page.goto(PRODUCTION);
+
+    await expect(weather(page)).toHaveText('17°C (Rainy)');
+
+    await update('2', 'A very long song title that keeps going and going and going on');
+    await expect(weather(page)).toHaveText('17°C');
+
+    await update('3', 'Song');
+    await expect(weather(page)).toHaveText('17°C (Rainy)');
+    expect(consoleErrors).toEqual([]);
+  });
+
   test('Open Meteo geocodes a place name and reads the night icon', async ({ page, host }) => {
     const traffic = await routeNetwork(page, {
       geocoding: json({ results: [{ latitude: 41.15, longitude: -8.61 }] }),
@@ -153,7 +203,7 @@ test.describe('Weather', () => {
     host.answer('bar_weather', ready({ apiKey: null }));
     await page.goto(PRODUCTION);
 
-    await expect(weather(page)).toHaveText('10°C');
+    await expect(weather(page)).toHaveText('10°C (Clear)');
     expect(traffic.provider.map((url) => url.host)).toEqual([
       'geocoding-api.open-meteo.com',
       'api.open-meteo.com',
@@ -196,7 +246,7 @@ test.describe('Weather', () => {
     host.answerBarSnapshot(available('1'));
     host.answer('bar_weather', ready());
     await page.goto(PRODUCTION);
-    await expect(weather(page)).toHaveText('17°C');
+    await expect(weather(page)).toHaveText('17°C (Rainy)');
 
     host.answer(
       'bar_weather',
@@ -213,7 +263,7 @@ test.describe('Weather', () => {
       outcome: available('2', '2'),
     });
 
-    await expect(weather(page)).toHaveText('5°C');
+    await expect(weather(page)).toHaveText('5°C (Cloudy)');
     expect(traffic.provider.map((url) => url.host)).toEqual([
       'weather.visualcrossing.com',
       'api.open-meteo.com',
@@ -243,7 +293,7 @@ test.describe('Weather', () => {
     host.answer('bar_weather', ready());
     host.answer('bar_action', { kind: 'completed' });
     await page.goto(PRODUCTION);
-    await expect(weather(page)).toHaveText('17°C');
+    await expect(weather(page)).toHaveText('17°C (Rainy)');
     await weather(page).click();
 
     await expect

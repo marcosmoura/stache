@@ -9,7 +9,7 @@ import { barAvailable, barUnavailable } from '../../../../../tests/fixtures';
 import { mockHost, type MockHost } from '../../../../../tests/ipc';
 
 import { Weather } from './Weather';
-import { temperatureLabel, weatherLook } from './Weather.state';
+import { conditionLabel, temperatureLabel, weatherLook } from './Weather.state';
 
 const KEY = 'SENTINEL-KEY-0123';
 
@@ -52,13 +52,27 @@ describe('Weather state', () => {
     expect(temperatureLabel({ feelslike: null, condition: 'rain' })).toBe('0°C');
   });
 
+  it('names each condition, and an unknown one as sunny', () => {
+    expect(conditionLabel('rain')).toBe('Rainy');
+    expect(conditionLabel('clearDay')).toBe('Sunny');
+    expect(conditionLabel('clearNight')).toBe('Clear');
+    expect(conditionLabel('partlyCloudyNight')).toBe('Partly cloudy');
+    expect(conditionLabel('thunderShowersNight')).toBe('Stormy');
+    expect(conditionLabel('toString')).toBe('Sunny');
+    expect(conditionLabel('unknown')).toBe('Sunny');
+  });
+
   it('picks the look for each state', () => {
     const configured = { configured: true, refreshIntervalMinutes: 20 };
 
     expect(weatherLook(undefined, undefined)).toBeNull();
     expect(weatherLook({ kind: 'unconfigured' }, configured)).toBeNull();
     expect(weatherLook(undefined, { configured: false, refreshIntervalMinutes: null })).toBeNull();
-    expect(weatherLook(undefined, configured)).toEqual({ icon: SunIcon, label: 'Loading...' });
+    expect(weatherLook(undefined, configured)).toEqual({
+      icon: SunIcon,
+      label: 'Loading...',
+      suffix: null,
+    });
     expect(
       weatherLook(
         {
@@ -68,7 +82,7 @@ describe('Weather state', () => {
         },
         configured,
       ),
-    ).toEqual({ icon: MoonIcon, label: '1°C' });
+    ).toEqual({ icon: MoonIcon, label: '1°C', suffix: ' (Clear)' });
     expect(
       weatherLook(
         {
@@ -83,13 +97,13 @@ describe('Weather state', () => {
 });
 
 describe('Weather', () => {
-  it('renders the icon and the rounded-up temperature', async () => {
+  it('renders the icon, the rounded-up temperature and the condition', async () => {
     host.answer('bar_weather', ready());
 
     const { screen } = await renderWithSnapshot(widget, barAvailable('1'));
     const button = screen.getByRole('button');
 
-    await expect.element(button).toHaveTextContent('13°C');
+    await expect.element(button).toHaveTextContent('13°C (Rainy)');
     expect(button.element().querySelector('svg')).not.toBeNull();
     expect(document.body.innerHTML).not.toContain(KEY);
     expect(document.body.innerHTML).not.toContain('41.15');
@@ -101,7 +115,7 @@ describe('Weather', () => {
 
     const { screen } = await renderWithSnapshot(widget, barAvailable('1'));
 
-    await expect.element(screen.getByRole('button')).toHaveTextContent('0°C');
+    await expect.element(screen.getByRole('button')).toHaveTextContent('0°C (Rainy)');
   });
 
   it.each([
@@ -174,10 +188,10 @@ describe('Weather', () => {
     const { screen, setView } = await renderWithSnapshot(widget, barAvailable('1'));
     const button = screen.getByRole('button');
 
-    await expect.element(button).toHaveTextContent('13°C');
+    await expect.element(button).toHaveTextContent('13°C (Rainy)');
     fetchMock.mockImplementation(() => vc(20.2, 'clear-night'));
     setView({ weatherEpoch: '1' });
-    await expect.element(button).toHaveTextContent('21°C');
+    await expect.element(button).toHaveTextContent('21°C (Clear)');
     expect(host.callsOf('bar_weather')).toHaveLength(2);
   });
 
@@ -186,7 +200,7 @@ describe('Weather', () => {
 
     const { screen } = await renderWithSnapshot(widget, barAvailable('1'));
 
-    await expect.element(screen.getByRole('button')).toHaveTextContent('13°C');
+    await expect.element(screen.getByRole('button')).toHaveTextContent('13°C (Rainy)');
     await screen.getByRole('button').click();
     await vi.waitFor(() => expect(host.callsOf('bar_action')).toHaveLength(1));
     expect(host.callsOf('bar_action')[0]!.args).toEqual({ action: 'weather' });

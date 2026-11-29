@@ -210,7 +210,7 @@ test.describe('Bar session', () => {
       .toEqual(['weather', 'cpu', 'battery', 'keep_awake', 'wifi', 'clock']);
     await expect.poll(() => focused(page)).toEqual(['Ghostty']);
     await expect(media(page)).toHaveText('Song - Band');
-    await expect(slot(page, 'weather').getByRole('button')).toHaveText('18°C');
+    await expect(slot(page, 'weather').getByRole('button')).toHaveText('18°C (Rainy)');
     await expect(slot(page, 'cpu').getByRole('button')).toHaveText('23%61°C');
     await expect(slot(page, 'battery').getByRole('button')).toHaveText('64% (Discharging)');
     await expect(slot(page, 'keep_awake').getByRole('button')).toHaveAccessibleName(
