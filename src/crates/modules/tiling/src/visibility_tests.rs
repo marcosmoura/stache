@@ -1572,6 +1572,42 @@ fn a_deferred_unhide_fallback_runs_when_the_application_was_not_observed_shown()
     assert_eq!(f.vis.outstanding(), 0);
 }
 
+/// Seen live (Device Hub, 2026-11-29): the `AXHidden` write timed out
+/// (`CannotComplete`, uncertain) while the application complied, and its
+/// readback said shown. The readback decides: the unhide is shown, not failed.
+#[test]
+fn an_uncertain_unhide_fallback_whose_readback_says_shown_is_shown() {
+    let f = Fixture::new(&["com.a"]);
+    let a = f.id(0);
+    hidden_and_confirmed(&f, 0);
+    assert_eq!(f.plan(vec![entry(a, true, true)]), vec![Planned::Unhide(a)]);
+    f.native.backend.refuse_visibility();
+    f.windows.script_hidden(written(
+        Err(stache_macos::ax::AxError::CannotComplete),
+        false,
+        IssuedKind::Uncertain,
+    ));
+    assert!(!f.vis.execute_unhide(&f.exec(), a));
+    let _ = f.vis.execute_deferred_fallbacks(&f.exec());
+    assert!(f.vis.owned().is_empty(), "the readback said shown");
+    assert_eq!(f.vis.outstanding(), 0);
+}
+
+/// The same for a hide: an uncertain write whose readback says hidden is
+/// confirmed.
+#[test]
+fn an_uncertain_hide_fallback_whose_readback_says_hidden_is_confirmed() {
+    let f = Fixture::new(&["com.a"]);
+    f.native.backend.refuse_visibility();
+    f.windows.script_hidden(written(
+        Err(stache_macos::ax::AxError::CannotComplete),
+        true,
+        IssuedKind::Uncertain,
+    ));
+    f.hide(0);
+    assert_eq!(f.vis.ownership(f.id(0)), Some(Ownership::Confirmed));
+}
+
 /// A deferred unhide whose record was replaced by a later hide before the
 /// fallback ran writes nothing and leaves the newer record alone.
 #[test]

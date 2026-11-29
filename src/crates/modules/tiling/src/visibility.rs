@@ -1862,8 +1862,14 @@ impl VisibilityControl {
     }
 
     /// The `AXHidden` fallback of a refused public hide, with its readback.
+    /// The readback decides: a write that timed out (`CannotComplete`) while
+    /// the application complied still reads hidden.
     fn hide_fallback(&self, exec: &Exec<'_>, application: ApplicationId) -> HideEvidence {
         match self.ax_write(exec, application, true, false) {
+            HiddenOutcome::Written {
+                observed: stache_macos::ax::AxReading::Value(true),
+                ..
+            } => HideEvidence::Confirmed,
             HiddenOutcome::Written { status: Ok(()), observed, .. } => {
                 if observed == stache_macos::ax::AxReading::Value(true) {
                     HideEvidence::Confirmed
@@ -2038,6 +2044,8 @@ impl VisibilityControl {
 
     /// The `AXHidden(false)` fallback of a refused public unhide, with its
     /// readback. A restore holds it to that readback (`Unsettled` otherwise).
+    /// The readback decides: a write that timed out (`CannotComplete`) while
+    /// the application complied still reads shown.
     fn unhide_fallback(
         &self,
         exec: &Exec<'_>,
@@ -2045,6 +2053,10 @@ impl VisibilityControl {
         restoring: bool,
     ) -> UnhideAttempt {
         let evidence = match self.ax_write(exec, application, false, restoring) {
+            HiddenOutcome::Written {
+                observed: stache_macos::ax::AxReading::Value(false),
+                ..
+            } => UnhideEvidence::Shown,
             HiddenOutcome::Written { status: Ok(()), observed, .. } => {
                 if observed == stache_macos::ax::AxReading::Value(false) {
                     UnhideEvidence::Shown
