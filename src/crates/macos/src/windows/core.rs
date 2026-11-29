@@ -1317,19 +1317,19 @@ impl<S: WindowSystem> Core<S> {
         if list.len() >= MAX_WINDOWS_PER_APPLICATION {
             return Err(Invalid::Unverified(AxError::CannotComplete));
         }
+        // A window listed under a new element (same `CGWindowID`) is rebound,
+        // whatever its old element still answers: the token stays valid.
+        if rebind_from(system, app, index, &mut list) {
+            app.windows[index].suspended = None;
+            rt.note_success();
+            return Ok(index);
+        }
         // Not a member any more: suspend it while its element lives, retire the
         // token otherwise, and tell the consumer.
         let liveness = element_alive::<S>(system, &app.windows[index]);
         if let Liveness::Unknown(error) = liveness {
             rt.note_error(error);
             return Err(Invalid::Unverified(error));
-        }
-        // A dead element whose window is listed under a new element (same
-        // `CGWindowID`) is rebound: the token stays valid.
-        if liveness == Liveness::Dead && rebind_from(system, app, index, &mut list) {
-            app.windows[index].suspended = None;
-            rt.note_success();
-            return Ok(index);
         }
         let kinds = depart::<S>(window.adapter(), window.epoch(), app, index, liveness);
         let suspended = app.windows.iter().any(|held| held.serial == window.serial());
@@ -1922,21 +1922,21 @@ fn adopt<S: WindowSystem>(
         };
     }
     // The same window (same `CGWindowID`) under a new element: macOS hands
-    // out new elements during a display reconfiguration. Rebind the held
-    // window instead of minting a second token for it.
-    // Only a held element proven dead is replaced: two live elements that claim
-    // one id stay two windows (and resolve as ambiguous).
-    if let Ok(cg) = ax.window_id(&element)
-        && let Some(index) = app.windows.iter().position(|held| {
-            held.cg == Some(cg) && element_alive::<S>(system, held) == Liveness::Dead
-        })
-    {
-        return if rebind::<S>(app, index, element) {
-            let returned = app.windows[index].suspended.take().is_some();
-            Adopted::Existing { index, returned }
-        } else {
-            Adopted::Gone
-        };
+    // out new elements during a display reconfiguration, and the old one may
+    // still answer. Rebind the held window instead of minting a second token.
+    if let Ok(cg) = ax.window_id(&element) {
+        match claimant::<S>(system, app, cg) {
+            Claim::None => {}
+            Claim::Held(index) => {
+                return if rebind::<S>(app, index, element) {
+                    let returned = app.windows[index].suspended.take().is_some();
+                    Adopted::Existing { index, returned }
+                } else {
+                    Adopted::Gone
+                };
+            }
+            Claim::Undecided => return Adopted::NotObservable,
+        }
     }
     let (key, observed) = match register::<S>(app, &element) {
         Ok(registered) => registered,
@@ -1982,6 +1982,54 @@ fn adopt<S: WindowSystem>(
         suspended: None,
     });
     Adopted::New(Box::new(snapshot))
+}
+
+/// Which tracked window a listed element carrying `cg` is, when it is one.
+enum Claim {
+    /// No tracked window takes it: a new window (or a second live element
+    /// listed next to the held one: two windows, resolved as ambiguous).
+    None,
+    /// The tracked window at this index, whose held element is not listed.
+    Held(usize),
+    /// A tracked window holds the id, but neither a listing nor its liveness
+    /// could be read: decided by a later listing.
+    Undecided,
+}
+
+/// The tracked window a listed element with window id `cg` replaces: one
+/// holding `cg` whose own element is absent from the application's current
+/// `AXWindows` (one fresh read, only when a tracked window holds `cg`),
+/// whatever that element's liveness: macOS lists a window under one element at
+/// a time, so a held element that answers but is no longer listed is the same
+/// window's old element. When the listing cannot be read, only a held element
+/// proven dead is replaced.
+fn claimant<S: WindowSystem>(system: &S, app: &AppState<S>, cg: u32) -> Claim {
+    let ax = system.ax();
+    let claims: Vec<usize> = app
+        .windows
+        .iter()
+        .enumerate()
+        .filter(|(_, held)| held.cg == Some(cg))
+        .map(|(index, _)| index)
+        .collect();
+    if claims.is_empty() {
+        return Claim::None;
+    }
+    let listed = ax
+        .set_messaging_timeout(&app.element, ELEMENT_TIMEOUT)
+        .and_then(|()| ax.windows(&app.element, 0, MAX_WINDOWS_PER_APPLICATION));
+    match listed {
+        Ok(list) => claims
+            .into_iter()
+            .find(|&index| {
+                !list.iter().any(|listed| ax.same_element(listed, &app.windows[index].element))
+            })
+            .map_or(Claim::None, Claim::Held),
+        Err(_) => claims
+            .into_iter()
+            .find(|&index| element_alive::<S>(system, &app.windows[index]) == Liveness::Dead)
+            .map_or(Claim::Undecided, Claim::Held),
+    }
 }
 
 /// Registers the per-window notifications on `element`. Returns its key and
@@ -2241,8 +2289,9 @@ fn retire_step<S: WindowSystem>(
             origin: SnapshotOrigin::Enumeration,
         });
     } else {
-        let liveness = element_alive::<S>(system, &app.windows[index]);
-        if liveness == Liveness::Dead && rebind_from(system, app, index, &mut retire.list) {
+        // Its id listed under another element is the same window, whatever
+        // the old element still answers: rebound, never suspended.
+        if rebind_from(system, app, index, &mut retire.list) {
             app.windows[index].suspended = None;
             let snapshot = reread::<S>(system, adapter, epoch, app, index, reads);
             en.adopted += 1;
@@ -2252,6 +2301,7 @@ fn retire_step<S: WindowSystem>(
             });
             return false;
         }
+        let liveness = element_alive::<S>(system, &app.windows[index]);
         for kind in depart::<S>(adapter, epoch, app, index, liveness) {
             rt.emit(kind);
         }
@@ -2380,15 +2430,13 @@ fn suspend_unlisted<S: WindowSystem>(
         let Some(index) = app.windows.iter().position(|held| held.serial == serial) else {
             continue;
         };
-        match element_alive::<S>(system, &app.windows[index]) {
-            Liveness::Alive => {
-                kinds.extend(depart::<S>(adapter, epoch, app, index, Liveness::Alive));
-            }
-            // The same window under a new element: rebind it silently.
-            Liveness::Dead => {
-                let _ = rebind_from(system, app, index, list);
-            }
-            Liveness::Unknown(_) => {}
+        // The same window listed under a new element (same `CGWindowID`) is
+        // rebound silently, whatever its old element still answers.
+        if rebind_from(system, app, index, list) {
+            continue;
+        }
+        if element_alive::<S>(system, &app.windows[index]) == Liveness::Alive {
+            kinds.extend(depart::<S>(adapter, epoch, app, index, Liveness::Alive));
         }
     }
     kinds

@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use stache_macos::applications::LifecycleKind;
-use stache_macos::ax::AxReading;
+use stache_macos::ax::{AxReading, AxSize};
 use stache_macos::windows::{
     ApplicationChange, Capability, EnumerationAbort, SnapshotOutcome, StaleReason, TabInfo,
-    TrackOutcome, WindowChange, WindowEventKind,
+    TrackOutcome, WindowChange, WindowEventKind, WindowSnapshot,
 };
 
 use super::*;
@@ -221,6 +221,72 @@ fn a_title_change_can_start_and_stop_an_exclusion() {
         ),
     });
     assert!(state.windows.contains_key(&w) && !state.excluded.contains_key(&w));
+}
+
+fn read_back(w: WindowInstance, snap: WindowSnapshot, stamp: Stamp) -> Input {
+    Input::Completion {
+        stamp,
+        result: CompletionResult::Snapshot(w, SnapshotOutcome::Snapshot(Box::new(snap))),
+    }
+}
+
+#[test]
+fn a_size_read_during_churn_does_not_exclude_for_good() {
+    let (state, mut feed) = fresh_state();
+    let w = feed.token(1, 1);
+    // A listing during a display change reads a tiny frame: refused.
+    let mut tiny = snapshot(w, "Finder", 49);
+    tiny.frame.size = AxReading::Value(AxSize { width: 0.0, height: 0.0 });
+    let (state, _) = step(
+        state,
+        feed.input(WindowEventKind::Snapshot {
+            snapshot: tiny,
+            origin: stache_macos::windows::SnapshotOrigin::Enumeration,
+        }),
+    );
+    assert_eq!(state.excluded[&w], ManagementExclusion::TooSmall);
+    // Its own geometry change asks for a read; the good one adopts it.
+    let (state, effects) = step(state, feed.change(w, WindowChange::Resized));
+    assert!(effects.contains(&Effect::Snapshot { stamp: feed.stamp, window: w }));
+    let (state, _) = step(state, read_back(w, snapshot(w, "Finder", 49), feed.stamp));
+    assert!(state.windows.contains_key(&w) && !state.excluded.contains_key(&w));
+    assert_eq!(state.workspaces[0].order, vec![w]);
+}
+
+#[test]
+fn a_subrole_read_during_churn_is_read_again_on_activation() {
+    let (state, mut feed) = fresh_state();
+    let w = feed.token(1, 1);
+    let mut panel = snapshot(w, "Aside", 97);
+    panel.subrole = AxReading::Value("AXUnknown".to_owned());
+    let (state, _) = step(
+        state,
+        feed.input(WindowEventKind::Snapshot {
+            snapshot: panel,
+            origin: stache_macos::windows::SnapshotOrigin::Enumeration,
+        }),
+    );
+    assert_eq!(state.excluded[&w], ManagementExclusion::NonStandardSubrole);
+    let (state, effects) = step(state, Input::Activated(app(1)));
+    assert!(effects.contains(&Effect::Snapshot { stamp: feed.stamp, window: w }));
+    let (state, _) = step(state, read_back(w, snapshot(w, "Aside", 97), feed.stamp));
+    assert!(state.windows.contains_key(&w) && !state.excluded.contains_key(&w));
+}
+
+#[test]
+fn a_rule_exclusion_is_not_read_again_on_activation_or_geometry() {
+    let (state, mut feed) = fresh_state();
+    let (state, _) = step(state, Input::Config {
+        revision: 1,
+        config: config(serde_json::json!({"ignore": [{"title": "secret"}]})),
+    });
+    let w = feed.token(1, 1);
+    let (state, _) = step(state, feed.created(w, "secret", 1));
+    assert!(state.excluded.contains_key(&w));
+    let (state, effects) = step(state, Input::Activated(app(1)));
+    assert!(!effects.contains(&Effect::Snapshot { stamp: feed.stamp, window: w }));
+    let (_, effects) = step(state, feed.change(w, WindowChange::Moved));
+    assert!(!effects.contains(&Effect::Snapshot { stamp: feed.stamp, window: w }));
 }
 
 #[test]

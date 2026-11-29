@@ -132,6 +132,131 @@ fn rebind_misses_yet_a_retired_window_still_listed_by_id_is_adopted_again() {
     assert_ne!(shots[0].window, tokens[0]);
 }
 
+// ---- replaced elements whose old element still answers ------------------------
+
+/// A display change: every window is listed under a new element with its
+/// `CGWindowID`, while the old elements still answer (alive, or unreadable).
+fn replace_all(h: &H, app_el: NodeId, nodes: &[NodeId]) -> Vec<NodeId> {
+    let fresh: Vec<NodeId> = (100..).take(nodes.len()).map(|cg| window_node(&h.ax, cg)).collect();
+    h.ax.edit(app_el, |n| n.windows = Ok(fresh.clone()));
+    fresh
+}
+
+#[test]
+fn rebind_every_replaced_element_on_a_listing_whatever_the_old_element_answers() {
+    let mut h = H::new();
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 3);
+    // The old elements stay alive, except one whose reads fail (unknown).
+    h.ax.edit(nodes[2], |n| {
+        n.strings.insert(WindowString::Role, Err(AxError::CannotComplete));
+    });
+    let fresh = replace_all(&h, app_el, &nodes);
+    let events = refresh(&mut h, app(1));
+    assert!(
+        changes(&events, WindowChange::Suspended).is_empty(),
+        "{events:?}"
+    );
+    assert!(
+        changes(&events, WindowChange::Destroyed).is_empty(),
+        "{events:?}"
+    );
+    let mut listed: Vec<WindowInstance> = snapshots(&events).iter().map(|s| s.window).collect();
+    listed.sort_unstable();
+    let mut expected = tokens;
+    expected.sort_unstable();
+    assert_eq!(listed, expected, "the same tokens, no new window");
+    assert_eq!(h.core.tracked_windows(), 3);
+    for (old, new) in nodes.iter().zip(&fresh) {
+        assert!(registered(&h, *new) && !registered(&h, *old));
+    }
+}
+
+#[test]
+fn rebind_a_write_to_a_window_whose_live_old_element_left_the_listing() {
+    let mut h = H::new();
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 1);
+    let fresh = replace_all(&h, app_el, &nodes);
+    assert!(matches!(
+        h.act(tokens[0], frame(5.0)),
+        WindowActionOutcome::Issued { kind: IssuedKind::Applied, .. }
+    ));
+    assert!(changes(&h.events(), WindowChange::Suspended).is_empty());
+    assert!(
+        h.ax.calls()
+            .iter()
+            .any(|call| matches!(call, Call::SetPosition(node, _) if *node == fresh[0]))
+    );
+}
+
+#[test]
+fn rebind_on_a_creation_never_suspends_the_window_it_replaces() {
+    let mut h = H::new();
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 1);
+    let fresh = replace_all(&h, app_el, &nodes);
+    h.obs.inject(500, AxNotification::WindowCreated, fresh[0]);
+    h.turn();
+    let events = h.events();
+    assert!(
+        changes(&events, WindowChange::Suspended).is_empty(),
+        "{events:?}"
+    );
+    assert!(snapshots(&events).is_empty(), "no second window: {events:?}");
+    assert_eq!(h.core.tracked_windows(), 1);
+    h.obs.inject(500, AxNotification::WindowMoved, fresh[0]);
+    h.turn();
+    assert_eq!(changes(&h.events(), WindowChange::Moved), vec![tokens[0]]);
+}
+
+#[test]
+fn rebind_a_suspended_window_listed_again_under_a_new_element_returns_it() {
+    let mut h = H::new();
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 2);
+    // Unlisted while alive: suspended.
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![nodes[1]]));
+    let events = refresh(&mut h, app(1));
+    assert_eq!(changes(&events, WindowChange::Suspended), vec![tokens[0]]);
+    // Listed again under a new element with its id: the same token returns.
+    let fresh = window_node(&h.ax, 100);
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![fresh, nodes[1]]));
+    let events = refresh(&mut h, app(1));
+    let listed: Vec<WindowInstance> = snapshots(&events).iter().map(|s| s.window).collect();
+    assert_eq!(listed, tokens, "{events:?}");
+    assert_eq!(h.core.tracked_windows(), 2);
+    assert!(registered(&h, fresh) && !registered(&h, nodes[0]));
+    // No longer refused as suspended.
+    assert!(matches!(
+        h.act(tokens[0], WindowAction::Raise),
+        WindowActionOutcome::Issued { .. }
+    ));
+}
+
+#[test]
+fn rebind_nothing_when_both_live_elements_of_one_id_are_listed() {
+    let mut h = H::new();
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 1);
+    let twin = window_node(&h.ax, 100);
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![nodes[0], twin]));
+    let events = refresh(&mut h, app(1));
+    let shots = snapshots(&events);
+    assert_eq!(shots.len(), 2, "{events:?}");
+    assert!(shots.iter().any(|s| s.window != tokens[0]), "a second window");
+    assert!(registered(&h, nodes[0]) && registered(&h, twin));
+    assert_eq!(h.core.tracked_windows(), 2);
+}
+
+#[test]
+fn rebind_nothing_for_an_inactive_tab_unlisted_next_to_another_id() {
+    let mut h = H::new();
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 1);
+    // A tab switch: the selected tab is another window with another id.
+    let other = window_node(&h.ax, 200);
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![other]));
+    let events = refresh(&mut h, app(1));
+    assert_eq!(changes(&events, WindowChange::Suspended), vec![tokens[0]]);
+    assert!(registered(&h, nodes[0]), "the inactive tab stays observed");
+    assert_eq!(h.core.tracked_windows(), 2);
+}
+
 // ---- the focused-window read ------------------------------------------------
 
 fn read_focus(h: &mut H, application: ApplicationId) -> FocusOutcome {

@@ -62,6 +62,7 @@ fn apply(state: &mut TilingState, input: Input, fx: &mut Vec<Effect>) {
             retry_unsettled(state, application);
             // A missed Space change must not leave a returned window unlisted.
             relist_unlisted(state, application, false);
+            reread_refused(state, Some(application), None, fx);
             if state.apps.contains_key(&application) {
                 // Provisional: only a window already on a visible workspace. The
                 // application's real focused window decides a workspace switch.
@@ -744,6 +745,8 @@ fn window_change(
                 // A held button makes this the user's gesture before any plan.
                 drag::observe(state, token, None, fx);
                 fx.push(geometry_read(state, stamp, token));
+            } else {
+                reread_refused(state, None, Some(token), fx);
             }
         }
         // Main-window changes carry no state, but a tab switch changes the main
@@ -784,6 +787,30 @@ fn reconcile_tabs(state: &TilingState, stamp: Stamp, token: WindowInstance, fx: 
     if state.tabs.reading() && state.windows.contains_key(&token) {
         fx.push(Effect::Snapshot { stamp, window: token });
     }
+}
+
+/// Reads again the windows refused at adoption for a subrole or size read
+/// (of `application`, or only `token`): a read made while the accessibility
+/// interface churned (a display change) must not exclude a window for good,
+/// so its next snapshot decides again and adopts it when it passes.
+fn reread_refused(
+    state: &TilingState,
+    application: Option<ApplicationId>,
+    token: Option<WindowInstance>,
+    fx: &mut Vec<Effect>,
+) {
+    let Some(stamp) = state.stamp else { return };
+    fx.extend(
+        state
+            .excluded
+            .iter()
+            .filter(|(held, why)| {
+                why.from_adoption_reads()
+                    && application.is_none_or(|application| held.application() == application)
+                    && token.is_none_or(|token| **held == token)
+            })
+            .map(|(held, _)| Effect::Snapshot { stamp, window: *held }),
+    );
 }
 
 fn observed_from(snapshot: &WindowSnapshot, hidden: bool) -> ObservedWindow {

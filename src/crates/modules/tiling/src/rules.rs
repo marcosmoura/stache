@@ -300,6 +300,18 @@ impl ManagementExclusion {
             Self::IgnoreRule { .. } => "ignore rule",
         }
     }
+
+    /// Whether the exclusion was decided at adoption from the window's subrole
+    /// or size, which a read made during accessibility churn can get wrong: such
+    /// a window is read again on its own geometry change and its application's
+    /// activation, and adopted once it passes.
+    #[must_use]
+    pub const fn from_adoption_reads(self) -> bool {
+        matches!(
+            self,
+            Self::NonStandardSubrole | Self::DialogTooSmall | Self::TooSmall
+        )
+    }
 }
 
 /// The legacy enumeration filter a window must pass to be *adopted*: sheets,
