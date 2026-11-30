@@ -651,6 +651,8 @@ fn window_event_kind(state: &mut TilingState, event: WindowEvent, fx: &mut Vec<E
         WindowEventKind::ObserverOverflow { application } => {
             mark(state, Scope::App(application), Cause::ObserverOverflow);
         }
+        // Diagnostics only: logged by the actor, decides nothing.
+        WindowEventKind::EnumerationReport { .. } => {}
         WindowEventKind::CapabilityChanged {
             capability: Capability::Accessibility,
             available,

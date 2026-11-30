@@ -230,6 +230,16 @@ pub enum WindowEventKind {
         /// Windows skipped.
         windows: usize,
     },
+    /// Diagnostics of a listing that was not clean (a listed element was not
+    /// adopted, or a tracked window is suspended): what each listed element
+    /// became and which windows are tracked and suspended. Emitted before the
+    /// matching completion; it decides nothing.
+    EnumerationReport {
+        /// The application.
+        application: ApplicationId,
+        /// The report.
+        report: ListingReport,
+    },
     /// Enumeration ended early.
     EnumerationAborted {
         /// The application.
@@ -258,6 +268,60 @@ pub enum WindowEventKind {
         /// What happened.
         note: EnhancedUiNote,
     },
+}
+
+/// What one listed element became in a listing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListedOutcome {
+    /// Adopted as a new window.
+    New,
+    /// A tracked window (or the same window under a new element, rebound).
+    Existing,
+    /// A suspended window listed again.
+    Returned,
+    /// Answered as gone (or its rebind could not register).
+    Gone,
+    /// Could not be observed.
+    NotObservable,
+    /// Its id and tab bar could not be read yet.
+    Transient,
+    /// The per-application cap was reached.
+    Capped,
+}
+
+/// How a listed element with an id was matched to a tracked window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListedClaim {
+    /// No tracked window holds the id: a new window.
+    None,
+    /// The tracked window with this serial holds it.
+    Held(u64),
+    /// Undecidable (the listing or liveness could not be read).
+    Undecided,
+}
+
+/// One listed element of a [`ListingReport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListedElement {
+    /// Its `CGWindowID`, when it could be read.
+    pub cg_window_id: Option<u32>,
+    /// What it became.
+    pub outcome: ListedOutcome,
+    /// The match by id, when one was attempted.
+    pub claim: Option<ListedClaim>,
+    /// The last observer registration error, when one failed.
+    pub register_error: Option<AxError>,
+}
+
+/// Diagnostics of one listing (bounded by the per-application window cap).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListingReport {
+    /// Every listed element, in listing order.
+    pub listed: Vec<ListedElement>,
+    /// The tracked windows afterwards: `(serial, CGWindowID)`.
+    pub tracked: Vec<(u64, Option<u32>)>,
+    /// The suspended ones among them.
+    pub suspended: Vec<(u64, Option<u32>)>,
 }
 
 /// What happened to an application's `AXEnhancedUserInterface` lease.

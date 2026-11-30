@@ -40,6 +40,8 @@ mod window;
 mod window_id;
 
 pub use api::{AxApi, AxElement, AxError, StringAttribute, SystemAx};
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use observer::{ALREADY_REGISTERED_CODE, add_status};
 pub use observer::{
     AxDrain, AxEvent, AxNotification, AxObserver, ElementKey, MAX_INTERNED_ELEMENTS,
     MAX_PENDING_EVENTS,

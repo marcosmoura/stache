@@ -95,8 +95,8 @@ pub use commands::{
 pub use driver::{Driver, RunLoopDriver, Waker};
 pub use events::{
     ApplicationChange, Capability, EnhancedUiNote, EnumerationAbort, EventBatch, EventQueue,
-    SnapshotOrigin, TabBar, TabBarId, TabBarRead, TabInfo, TabMember, WindowChange, WindowEvent,
-    WindowEventKind, WindowSnapshot,
+    ListedClaim, ListedElement, ListedOutcome, ListingReport, SnapshotOrigin, TabBar, TabBarId,
+    TabBarRead, TabInfo, TabMember, WindowChange, WindowEvent, WindowEventKind, WindowSnapshot,
 };
 pub use frames::FRAME_MAILBOX_BOUND;
 pub use identity::{AdapterId, RuntimeEpoch, WindowInstance};

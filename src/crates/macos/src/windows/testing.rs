@@ -30,7 +30,12 @@ struct PidScript {
     pending: Vec<(AxNotification, NodeId)>,
     overflow: bool,
     add_error: Option<AxError>,
+    /// An error every add answers while being applied natively anyway (a
+    /// timed-out add the application processed later, as in a dark wake).
+    applied_add_error: Option<AxError>,
     remove_error: Option<AxError>,
+    /// The native registrations: an add of a pair already here answers
+    /// `kAXErrorNotificationAlreadyRegistered`, like `AXObserverAddNotification`.
     registrations: Vec<(NodeId, AxNotification)>,
     /// Callback-delivered, unregistered elements still held (like the real
     /// mailbox's interned entries) until the owner releases them.
@@ -78,6 +83,12 @@ impl FakeObservers {
 
     pub fn set_add_error(&self, pid: i32, error: Option<AxError>) {
         lock(&self.state).pids.entry(pid).or_default().add_error = error;
+    }
+
+    /// Makes every add of `pid` answer `error` yet register natively (an add
+    /// that times out and that the application processes after the timeout).
+    pub fn set_applied_add_error(&self, pid: i32, error: Option<AxError>) {
+        lock(&self.state).pids.entry(pid).or_default().applied_add_error = error;
     }
 
     pub fn set_remove_error(&self, pid: i32, error: Option<AxError>) {
@@ -143,13 +154,27 @@ impl WindowObserver<FakeWindowElement> for FakeObserver {
         let node = element.node();
         let mut state = lock(&self.script.state);
         let script = state.pids.entry(self.pid).or_default();
+        let known = script.registrations.contains(&(node, notification));
         if let Some(error) = script.add_error {
             return Err(error);
         }
-        if !script.registrations.contains(&(node, notification)) {
+        if let Some(error) = script.applied_add_error {
+            if !known {
+                script.registrations.push((node, notification));
+            }
+            return Err(error);
+        }
+        // The native result code, classified the way the real wrapper does.
+        let code = if known {
+            crate::ax::ALREADY_REGISTERED_CODE
+        } else {
+            0
+        };
+        if !known {
             script.registrations.push((node, notification));
         }
         drop(state);
+        crate::ax::add_status(code)?;
         self.ax.record(Call::Observe(node, notification));
         Ok(key_of(node))
     }

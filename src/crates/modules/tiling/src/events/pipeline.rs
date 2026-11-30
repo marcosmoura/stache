@@ -112,8 +112,10 @@ const fn event_application(kind: &WindowEventKind) -> Option<ApplicationId> {
         | WindowEventKind::EnumerationUnsettled { application, .. }
         | WindowEventKind::EnumerationAborted { application, .. }
         | WindowEventKind::ObserverOverflow { application } => Some(*application),
-        // Lease notes are bounded and never need a refresh.
-        WindowEventKind::CapabilityChanged { .. } | WindowEventKind::EnhancedUi { .. } => None,
+        // Lease notes and listing reports are bounded and never need a refresh.
+        WindowEventKind::CapabilityChanged { .. }
+        | WindowEventKind::EnhancedUi { .. }
+        | WindowEventKind::EnumerationReport { .. } => None,
     }
 }
 

@@ -257,6 +257,137 @@ fn rebind_nothing_for_an_inactive_tab_unlisted_next_to_another_id() {
     assert_eq!(h.core.tracked_windows(), 2);
 }
 
+// ---- a lid close (clamshell sleep and dark wake) ----------------------------
+//
+// While the lid closes, macOS swaps the display layout and back within a few
+// seconds, hands out new AX elements and answers reads with `CannotComplete`.
+// An `AXObserverAddNotification` that times out may still be applied by the
+// application: every later add of that element answers
+// `kAXErrorNotificationAlreadyRegistered`. That answer is a registration, not a
+// failure; read as one, the element was refused (`NotObservable`/`Gone`) on
+// every listing and its window stayed suspended for good.
+
+fn unsettled(events: &[WindowEvent]) -> bool {
+    kinds(events)
+        .iter()
+        .any(|kind| matches!(kind, WindowEventKind::EnumerationUnsettled { .. }))
+}
+
+/// The dark wake: adds time out yet are applied natively.
+fn dark_wake_adds(h: &H, on: bool) {
+    h.obs.set_applied_add_error(500, on.then_some(AxError::CannotComplete));
+}
+
+#[test]
+fn lid_close_returns_a_window_adopted_without_an_id_once_the_listing_reads_cleanly() {
+    let mut h = H::with_options(1024, false, true);
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 1);
+    // The lid closes: the element dies and a transitional one is listed whose
+    // id and frame cannot be read.
+    h.ax.kill(nodes[0]);
+    let dark = window_node(&h.ax, 100);
+    h.ax.edit(dark, |n| {
+        n.window_id = Err(crate::ax::WindowIdError::Ax(AxError::CannotComplete));
+        n.position = Err(AxError::CannotComplete);
+        n.size = Err(AxError::CannotComplete);
+    });
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![dark]));
+    assert_eq!(
+        h.act(tokens[0], frame(5.0)),
+        WindowActionOutcome::Stale(StaleReason::NotMember)
+    );
+    assert_eq!(changes(&h.events(), WindowChange::Destroyed), vec![tokens[0]]);
+    let shots = snapshots(&refresh(&mut h, app(1)));
+    assert_eq!(shots.len(), 1);
+    assert_eq!(shots[0].cg_window_id, None, "adopted without its id");
+    let window = shots[0].window;
+
+    // The lid opens: the window is listed under a new element with its id
+    // while the adds still time out (and are applied); the transitional
+    // element answers but is no longer listed.
+    let fresh = window_node(&h.ax, 100);
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![fresh]));
+    dark_wake_adds(&h, true);
+    let events = refresh(&mut h, app(1));
+    assert_eq!(changes(&events, WindowChange::Suspended), vec![window]);
+    assert!(unsettled(&events), "{events:?}");
+    // The listing says why, for the debug log.
+    let report = kinds(&events)
+        .into_iter()
+        .find_map(|kind| match kind {
+            WindowEventKind::EnumerationReport { report, .. } => Some(report),
+            _ => None,
+        })
+        .expect("a listing report");
+    assert_eq!(report.listed, vec![ListedElement {
+        cg_window_id: Some(100),
+        outcome: ListedOutcome::NotObservable,
+        claim: Some(ListedClaim::None),
+        register_error: Some(AxError::CannotComplete),
+    }]);
+    assert_eq!(report.suspended, vec![(window.serial(), None)]);
+
+    // Everything reads cleanly again: the window returns under its token and
+    // the listing settles (no further relist).
+    dark_wake_adds(&h, false);
+    h.ax.edit(dark, |n| n.window_id = Ok(100));
+    let events = refresh(&mut h, app(1));
+    assert!(!unsettled(&events), "{events:?}");
+    let listed: Vec<WindowInstance> = snapshots(&events).iter().map(|s| s.window).collect();
+    assert_eq!(listed, vec![window], "{events:?}");
+    assert_eq!(h.core.tracked_windows(), 1);
+    assert!(registered(&h, fresh) && !registered(&h, dark));
+    assert!(matches!(
+        h.act(window, WindowAction::Raise),
+        WindowActionOutcome::Issued { .. }
+    ));
+    // The next listing is settled too.
+    assert!(!unsettled(&refresh(&mut h, app(1))));
+}
+
+#[test]
+fn lid_close_returns_a_suspended_window_whose_new_element_was_registered_by_a_timed_out_add() {
+    let mut h = H::with_options(1024, false, true);
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 1);
+    // The old element stays alive but unlisted; the new one is listed while
+    // the adds time out (and are applied).
+    let fresh = window_node(&h.ax, 100);
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![fresh]));
+    dark_wake_adds(&h, true);
+    let events = refresh(&mut h, app(1));
+    assert_eq!(changes(&events, WindowChange::Suspended), tokens);
+    assert!(unsettled(&events), "{events:?}");
+
+    dark_wake_adds(&h, false);
+    let events = refresh(&mut h, app(1));
+    assert!(!unsettled(&events), "{events:?}");
+    let listed: Vec<WindowInstance> = snapshots(&events).iter().map(|s| s.window).collect();
+    assert_eq!(listed, tokens, "{events:?}");
+    assert!(registered(&h, fresh) && !registered(&h, nodes[0]));
+}
+
+#[test]
+fn lid_close_a_reread_of_a_window_whose_new_element_was_registered_by_a_timed_out_add_rebinds() {
+    let mut h = H::with_options(1024, false, true);
+    let (app_el, nodes, tokens) = h.app_with_windows(app(1), 500, 1);
+    h.ax.kill(nodes[0]);
+    let fresh = window_node(&h.ax, 100);
+    h.ax.edit(app_el, |n| n.windows = Ok(vec![fresh]));
+    // A creation of the new element arrives while the adds time out.
+    dark_wake_adds(&h, true);
+    h.obs.inject(500, AxNotification::WindowCreated, fresh);
+    h.turn();
+    let _ = h.events();
+    dark_wake_adds(&h, false);
+    // A single read (an activation re-reading a refused window) finds it.
+    let window = tokens[0];
+    let SnapshotOutcome::Snapshot(shot) = h.run(|reply| Command::Snapshot { window, reply }) else {
+        panic!("no snapshot");
+    };
+    assert_eq!((shot.window, shot.cg_window_id), (window, Some(100)));
+    assert!(registered(&h, fresh));
+}
+
 // ---- the focused-window read ------------------------------------------------
 
 fn read_focus(h: &mut H, application: ApplicationId) -> FocusOutcome {

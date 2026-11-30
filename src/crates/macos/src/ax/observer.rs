@@ -52,6 +52,32 @@ pub const MAX_PENDING_EVENTS: usize = 256;
 /// The most callback-delivered, unregistered elements held at once.
 pub const MAX_INTERNED_ELEMENTS: usize = 256;
 
+/// `kAXErrorNotificationAlreadyRegistered`.
+const NOTIFICATION_ALREADY_REGISTERED: i32 = -25209;
+
+/// What an `AXObserverAddNotification` result code means for the
+/// registration: `Ok` when the notification is registered on the element
+/// afterwards. "Already registered" is registered: an earlier add that timed
+/// out (`CannotComplete`, typical while macOS reconfigures displays on a lid
+/// close) may still have been applied by the application, and a removal that
+/// failed leaves the registration in place. Treating it as a failure would
+/// refuse that element forever.
+///
+/// # Errors
+///
+/// The classified failure for any other non-zero code.
+pub const fn add_status(code: i32) -> Result<(), AxError> {
+    match code {
+        0 | NOTIFICATION_ALREADY_REGISTERED => Ok(()),
+        other => Err(AxError::from_code(other)),
+    }
+}
+
+/// The raw code an add answers when the notification is already registered on
+/// the element (for fakes that model the native call).
+#[cfg(any(test, feature = "testing"))]
+pub const ALREADY_REGISTERED_CODE: i32 = NOTIFICATION_ALREADY_REGISTERED;
+
 /// A notification the adapters observe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AxNotification {
@@ -501,11 +527,11 @@ impl AxObserver {
                 refcon,
             )
         };
-        if code != 0 {
+        if let Err(error) = add_status(code) {
             if !self.registrations.iter().any(|(held, _)| *held == key) {
                 self.context.mailbox.borrow_mut().forget(key);
             }
-            return Err(AxError::from_code(code));
+            return Err(error);
         }
         if !self.registrations.contains(&(key, notification)) {
             self.registrations.push((key, notification));

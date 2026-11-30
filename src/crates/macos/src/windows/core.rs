@@ -39,9 +39,9 @@ use super::commands::{
     TrackOutcome, TrackRequest, WindowAction,
 };
 use super::events::{
-    ApplicationChange, Capability, EnhancedUiNote, EnumerationAbort, EventQueue, SnapshotOrigin,
-    TabBar, TabBarId, TabBarRead, TabInfo, TabMember, WindowChange, WindowEvent, WindowEventKind,
-    WindowSnapshot,
+    ApplicationChange, Capability, EnhancedUiNote, EnumerationAbort, EventQueue, ListedClaim,
+    ListedElement, ListedOutcome, ListingReport, SnapshotOrigin, TabBar, TabBarId, TabBarRead,
+    TabInfo, TabMember, WindowChange, WindowEvent, WindowEventKind, WindowSnapshot,
 };
 use super::frames::{FrameMailbox, MAX_FRAMES_PER_TURN, OwnedMailbox, PendingFrame, done};
 use super::identity::{AdapterId, RuntimeEpoch, WindowInstance};
@@ -238,6 +238,16 @@ struct AppState<S: WindowSystem> {
     suspensions: u64,
     /// The `AXEnhancedUserInterface` lease state.
     eui: Eui,
+    /// What the last adoption found (listing diagnostics only).
+    trace: AdoptTrace,
+}
+
+/// What one adoption found, for the listing report.
+#[derive(Clone, Copy, Default)]
+struct AdoptTrace {
+    cg: Option<u32>,
+    claim: Option<ListedClaim>,
+    register_error: Option<AxError>,
 }
 
 impl<S: WindowSystem> AppState<S> {
@@ -261,6 +271,8 @@ struct Enumeration<E> {
     retire: Option<Retire<E>>,
     /// Listed windows skipped because their id or tab bar was unreadable.
     transient: usize,
+    /// What each listed element became (the listing report).
+    listed: Vec<ListedElement>,
 }
 
 /// Tracked windows the pages missed, checked against one fresh full listing a
@@ -586,6 +598,21 @@ enum Adopted {
     NotObservable,
     /// Listed, but its id and tab bar could not be read yet: not adopted.
     Transient,
+}
+
+impl Adopted {
+    /// The report's name for this outcome.
+    const fn outcome(&self) -> ListedOutcome {
+        match self {
+            Self::Existing { returned: true, .. } => ListedOutcome::Returned,
+            Self::Existing { .. } => ListedOutcome::Existing,
+            Self::New(_) => ListedOutcome::New,
+            Self::Gone => ListedOutcome::Gone,
+            Self::Capped => ListedOutcome::Capped,
+            Self::NotObservable => ListedOutcome::NotObservable,
+            Self::Transient => ListedOutcome::Transient,
+        }
+    }
 }
 
 impl<S: WindowSystem> Core<S> {
@@ -972,6 +999,7 @@ impl<S: WindowSystem> Core<S> {
             tab_bars: TabBars::default(),
             suspensions: 0,
             eui: Eui::default(),
+            trace: AdoptTrace::default(),
         };
         // Observation is installed BEFORE the first enumeration read.
         for notification in APPLICATION_NOTIFICATIONS {
@@ -1002,6 +1030,7 @@ impl<S: WindowSystem> Core<S> {
             seen: HashSet::new(),
             retire: None,
             transient: 0,
+            listed: Vec::new(),
         });
         rt.apps.insert(request.application, app);
         TrackOutcome::Tracking
@@ -1032,6 +1061,7 @@ impl<S: WindowSystem> Core<S> {
             seen: HashSet::new(),
             retire: None,
             transient: 0,
+            listed: Vec::new(),
         });
         TrackOutcome::Tracking
     }
@@ -1242,6 +1272,13 @@ impl<S: WindowSystem> Core<S> {
                 element,
                 *reads,
             );
+            let trace = app.trace;
+            en.listed.push(ListedElement {
+                cg_window_id: trace.cg,
+                outcome: adopted.outcome(),
+                claim: trace.claim,
+                register_error: trace.register_error,
+            });
             match adopted {
                 Adopted::New(snapshot) => {
                     en.adopted += 1;
@@ -1905,9 +1942,11 @@ fn adopt<S: WindowSystem>(
     reads: Reads,
 ) -> Adopted {
     let ax = system.ax();
+    app.trace = AdoptTrace::default();
     if let Some(index) =
         app.windows.iter().position(|held| ax.same_element(&held.element, &element))
     {
+        app.trace.cg = app.windows[index].cg;
         let returned = app.windows[index].suspended.take().is_some();
         return Adopted::Existing { index, returned };
     }
@@ -1925,7 +1964,14 @@ fn adopt<S: WindowSystem>(
     // out new elements during a display reconfiguration, and the old one may
     // still answer. Rebind the held window instead of minting a second token.
     if let Ok(cg) = ax.window_id(&element) {
-        match claimant::<S>(system, app, cg) {
+        app.trace.cg = Some(cg);
+        let claim = claimant::<S>(system, app, cg);
+        app.trace.claim = Some(match claim {
+            Claim::None => ListedClaim::None,
+            Claim::Held(index) => ListedClaim::Held(app.windows[index].serial),
+            Claim::Undecided => ListedClaim::Undecided,
+        });
+        match claim {
             Claim::None => {}
             Claim::Held(index) => {
                 return if rebind::<S>(app, index, element) {
@@ -2009,7 +2055,7 @@ fn claimant<S: WindowSystem>(system: &S, app: &AppState<S>, cg: u32) -> Claim {
         .windows
         .iter()
         .enumerate()
-        .filter(|(_, held)| held.cg == Some(cg))
+        .filter(|(_, held)| known_id::<S>(system, held) == Some(cg))
         .map(|(index, _)| index)
         .collect();
     if claims.is_empty() {
@@ -2050,13 +2096,17 @@ fn register<S: WindowSystem>(
                 }
             }
             Err(AxError::InvalidElement) => {
+                app.trace.register_error = Some(AxError::InvalidElement);
                 if let Some(held) = key {
                     app.observer.forget_destroyed(held);
                     app.regs.retain(|(registered, _)| *registered != held);
                 }
                 return Err(true);
             }
-            Err(_) => observed = false,
+            Err(error) => {
+                app.trace.register_error = Some(error);
+                observed = false;
+            }
         }
     }
     key.map(|key| (key, observed)).ok_or(false)
@@ -2064,7 +2114,7 @@ fn register<S: WindowSystem>(
 
 /// The position in `list` of an element that is the same window as the held
 /// window at `index` (same `CGWindowID`) but a different element no tracked
-/// window holds. `None` when the held window has no known id.
+/// window holds. `None` when the held window's id is neither known nor readable.
 fn find_replacement<S: WindowSystem>(
     system: &S,
     app: &AppState<S>,
@@ -2072,11 +2122,22 @@ fn find_replacement<S: WindowSystem>(
     list: &[Element<S>],
 ) -> Option<usize> {
     let ax = system.ax();
-    let cg = app.windows[index].cg?;
+    let cg = known_id::<S>(system, &app.windows[index])?;
     list.iter().position(|candidate| {
         !app.windows.iter().any(|held| ax.same_element(&held.element, candidate))
             && ax.set_messaging_timeout(candidate, ELEMENT_TIMEOUT).is_ok()
             && ax.window_id(candidate).ok() == Some(cg)
+    })
+}
+
+/// The `CGWindowID` of a tracked window: the one recorded, or, for a window
+/// adopted while its id could not be read (a lid-close dark wake hands out
+/// elements that answer nothing for a moment), a fresh read of its element.
+fn known_id<S: WindowSystem>(system: &S, held: &Tracked<Element<S>>) -> Option<u32> {
+    held.cg.or_else(|| {
+        let ax = system.ax();
+        ax.set_messaging_timeout(&held.element, ELEMENT_TIMEOUT).ok()?;
+        ax.window_id(&held.element).ok()
     })
 }
 
@@ -2156,6 +2217,26 @@ fn finish_enumeration<S: WindowSystem>(
     en: &Enumeration<Element<S>>,
     truncated: bool,
 ) {
+    if let Some(app) = rt.apps.get(&en.app) {
+        let unadopted = en
+            .listed
+            .iter()
+            .any(|listed| !matches!(listed.outcome, ListedOutcome::New | ListedOutcome::Existing));
+        let suspended: Vec<(u64, Option<u32>)> = app
+            .windows
+            .iter()
+            .filter(|held| held.suspended.is_some())
+            .map(|held| (held.serial, held.cg))
+            .collect();
+        if unadopted || !suspended.is_empty() {
+            let report = ListingReport {
+                listed: en.listed.clone(),
+                tracked: app.windows.iter().map(|held| (held.serial, held.cg)).collect(),
+                suspended,
+            };
+            rt.emit(WindowEventKind::EnumerationReport { application: en.app, report });
+        }
+    }
     if en.transient > 0 {
         rt.emit(WindowEventKind::EnumerationUnsettled {
             application: en.app,

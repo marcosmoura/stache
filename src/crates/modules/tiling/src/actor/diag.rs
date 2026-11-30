@@ -119,6 +119,10 @@ impl Diag {
                 stache_macos::windows::WindowEventKind::EnhancedUi { application, note } => {
                     self.enhanced_ui(state, *application, *note);
                 }
+                stache_macos::windows::WindowEventKind::EnumerationReport {
+                    application,
+                    report,
+                } => Self::listing_report(state, logger, *application, report),
                 stache_macos::windows::WindowEventKind::Window {
                     window,
                     change: stache_macos::windows::WindowChange::Focused,
@@ -379,6 +383,46 @@ impl Diag {
         logger.debug(format!(
             "tiling: {} {what}{fullscreen}: {window:?}",
             label(state, window.application())
+        ));
+    }
+
+    /// Logs the report of a listing that was not clean (debug): per listed
+    /// element its id, outcome, match by id and registration error, then the
+    /// tracked and suspended windows as `serial#id`.
+    fn listing_report(
+        state: &TilingState,
+        logger: &ScopedLogger,
+        application: ApplicationId,
+        report: &stache_macos::windows::ListingReport,
+    ) {
+        let id = |cg: Option<u32>| cg.map_or_else(|| "?".to_owned(), |cg| cg.to_string());
+        let listed: Vec<String> = report
+            .listed
+            .iter()
+            .map(|element| {
+                let claim =
+                    element.claim.map_or_else(String::new, |claim| format!(" claim={claim:?}"));
+                let error = element
+                    .register_error
+                    .map_or_else(String::new, |error| format!(" register={error:?}"));
+                format!(
+                    "#{} {:?}{claim}{error}",
+                    id(element.cg_window_id),
+                    element.outcome
+                )
+            })
+            .collect();
+        let windows = |held: &[(u64, Option<u32>)]| {
+            held.iter()
+                .map(|(serial, cg)| format!("{serial}#{}", id(*cg)))
+                .collect::<Vec<_>>()
+        };
+        logger.debug(format!(
+            "tiling: listing {}: listed [{}]; tracked [{}]; suspended [{}]",
+            label(state, application),
+            listed.join(", "),
+            windows(&report.tracked).join(", "),
+            windows(&report.suspended).join(", "),
         ));
     }
 
