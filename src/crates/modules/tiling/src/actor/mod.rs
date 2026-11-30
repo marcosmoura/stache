@@ -1489,9 +1489,7 @@ impl Engine {
             self.shown_at.insert(application, now);
         }
         self.note_border_visibility(&input, now);
-        if let Some(state) = &self.state {
-            self.diag.input(state, &input);
-        }
+        self.log_input(&input);
         // Hiding the frontmost application makes the system activate another
         // one. When that one is being hidden by us too (its hide is in flight or
         // its hidden notice is still due), the activation is our own doing, not
@@ -1585,6 +1583,20 @@ impl Engine {
             self.retime(now);
         }
         true
+    }
+
+    /// Logs an input before the transition consumes it; a focus read answer
+    /// with how long the read took.
+    fn log_input(&self, input: &Input) {
+        let Some(state) = &self.state else { return };
+        self.diag.input(state, input);
+        if let Input::Completion {
+            result: CompletionResult::Focus(application, outcome),
+            ..
+        } = input
+        {
+            self.diag.focus_answer(state, *application, *outcome, self.clock.now());
+        }
     }
 
     /// Copies the runtime-owned hidden applications into the pure state.
@@ -1923,6 +1935,9 @@ impl Engine {
             }
             _ => None,
         };
+        if let Effect::ReadFocus { application, .. } = &effect {
+            self.diag.focus_read_sent(*application, self.clock.now());
+        }
         if let Err(error) = self.runner.submit(effect.clone()) {
             if let (Effect::Focus { .. }, Some(visibility)) = (&effect, &self.visibility) {
                 visibility.finish_focus();

@@ -4230,6 +4230,105 @@ mod parking {
         assert_eq!(desk.parks(), 0, "an activation never parks");
     }
 
+    fn focus_reads(desk: &Desktop, app: usize) -> usize {
+        desk.rig
+            .backend
+            .calls()
+            .iter()
+            .filter(|call| **call == FakeBackendCall::FocusedWindow(desk.ids[app]))
+            .count()
+    }
+
+    /// `WhatsApp` is activated and every focus read answers `Unresolved` (as
+    /// `CannotComplete` under load) until the timed re-reads ran out: nothing
+    /// switches, nothing parks, nothing reads again by itself.
+    fn whatsapp_undecided() -> (Desktop, WindowInstance) {
+        let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+        desk.rig.backend.script_unfocused(desk.ids[WHATSAPP]);
+        let first = focus_reads(&desk, WHATSAPP);
+        desk.frontmost = WHATSAPP;
+        desk.submit(Input::Activated(desk.ids[WHATSAPP]));
+        desk.settle();
+        // Each wait is armed when the previous answer is in; each pass fires one.
+        for _ in 0..2 * crate::actor::FOCUS_REREAD_BACKOFF.len() {
+            desk.rig.clock.advance(Duration::from_secs(2));
+            desk.settle();
+        }
+        let spent = first + 1 + crate::actor::FOCUS_REREAD_BACKOFF.len();
+        assert_eq!(focus_reads(&desk, WHATSAPP), spent, "the timed re-reads ran out");
+        desk.rig.clock.advance(Duration::from_secs(10));
+        desk.settle();
+        assert_eq!(focus_reads(&desk, WHATSAPP), spent, "no timer reads again");
+        assert_eq!(desk.visible_workspace(), "terminal");
+        assert_eq!(desk.parks(), 0);
+        (desk, whatsapp)
+    }
+
+    /// Live 2026-11-29 (Zed): the application's unhide notice arrives after
+    /// the timed re-reads gave up. The notice reads again, its answer
+    /// switches, and nothing is parked.
+    #[test]
+    fn an_unhide_after_the_timed_focus_rereads_ran_out_reads_again_and_switches() {
+        let (mut desk, whatsapp) = whatsapp_undecided();
+        let before = focus_reads(&desk, WHATSAPP);
+        desk.app_focuses(WHATSAPP, whatsapp);
+        desk.shown[WHATSAPP] = true;
+        desk.notify(WHATSAPP, LifecycleKind::Unhidden);
+        desk.settle();
+        assert_eq!(focus_reads(&desk, WHATSAPP), before + 1, "one read");
+        assert_eq!(desk.visible_workspace(), "communication");
+        desk.rig.clock.advance(ACTIVATION_GRACE * 2);
+        desk.settle();
+        assert_eq!(desk.parks(), 0, "an activation never parks");
+        assert!(desk.snap().parking.is_empty());
+    }
+
+    /// The same with an accessibility notification from the application (its
+    /// own `AXApplicationShown`) as the sign.
+    #[test]
+    fn an_accessibility_notice_after_the_timed_focus_rereads_ran_out_reads_again() {
+        let (mut desk, whatsapp) = whatsapp_undecided();
+        let before = focus_reads(&desk, WHATSAPP);
+        desk.app_focuses(WHATSAPP, whatsapp);
+        desk.rig.push(WindowEventKind::Application {
+            application: desk.ids[WHATSAPP],
+            change: stache_macos::windows::ApplicationChange::Shown,
+        });
+        desk.settle();
+        assert_eq!(focus_reads(&desk, WHATSAPP), before + 1, "one read");
+        assert_eq!(desk.visible_workspace(), "communication");
+        assert_eq!(desk.parks(), 0);
+    }
+
+    /// The live `Background` question: a focus notice of the activated
+    /// application's window and its activation drained in the same turn, in
+    /// either arrival order. The activation is admitted when it is submitted,
+    /// window notices when the turn drains the sink, so the notice is applied
+    /// after the activation and followed (its read answers nothing).
+    #[test]
+    fn a_focus_notice_drained_with_the_activation_is_followed() {
+        for notice_first in [false, true] {
+            let (mut desk, whatsapp) = whatsapp_hidden(Delivery::Immediate);
+            desk.rig.backend.script_unfocused(desk.ids[WHATSAPP]);
+            desk.frontmost = WHATSAPP;
+            let focus = WindowEventKind::Window {
+                window: whatsapp,
+                change: WindowChange::Focused,
+            };
+            if notice_first {
+                desk.rig.push(focus);
+                desk.rig.ingress.submit(Input::Activated(desk.ids[WHATSAPP])).expect("a");
+            } else {
+                desk.rig.ingress.submit(Input::Activated(desk.ids[WHATSAPP])).expect("a");
+                desk.rig.push(focus);
+            }
+            assert!(desk.rig.engine.turn().processed >= 2, "one turn");
+            desk.settle();
+            assert_eq!(desk.visible_workspace(), "communication", "{notice_first}");
+            assert_eq!(desk.snap().focus.window, Some(whatsapp));
+        }
+    }
+
     /// Cmd-Tab where macOS reports the unhide a turn before the activation.
     #[test]
     fn an_unhide_reported_before_its_activation_parks_nothing() {

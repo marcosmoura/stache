@@ -2177,6 +2177,142 @@ fn an_unmanaged_activation_sets_the_mark_without_a_reread() {
     assert_eq!(focus_reads(&world.send(Input::RereadFocus(browser)), browser), 0);
 }
 
+// ------------------------------------------- signs of an undecided activation
+
+/// The browser is active and its focus reads answered `Unresolved` past the
+/// timed re-reads: its decision is open and no read is in flight.
+fn undecided_browser() -> (World, WindowInstance, WindowInstance) {
+    let (mut world, term, files) = dialog_world();
+    let browser = files.application();
+    world.send(Input::Activated(browser));
+    focus_read(&mut world, browser, FocusOutcome::Unresolved);
+    for _ in 0..4 {
+        assert_eq!(focus_reads(&world.send(Input::RereadFocus(browser)), browser), 1);
+        focus_read(&mut world, browser, FocusOutcome::Unresolved);
+    }
+    assert!(!world.state.pending_focus.inflight.contains(&browser));
+    assert!(world.ws("term").visible && !world.ws("files").visible);
+    (world, term, files)
+}
+
+fn browser_lifecycle(kind: LifecycleKind) -> Input {
+    Input::Lifecycle {
+        kind,
+        info: info(2, "com.browser", "Browser"),
+    }
+}
+
+/// Every sign of the undecided active application: its lifecycle notices,
+/// an application-level and a window-level accessibility notification, and
+/// its windows' coalesced moved or resized notices.
+fn signs(world: &mut World, files: WindowInstance) -> Vec<Input> {
+    let browser = files.application();
+    vec![
+        browser_lifecycle(LifecycleKind::Unhidden),
+        browser_lifecycle(LifecycleKind::Hidden),
+        world.feed.input(WindowEventKind::Application {
+            application: browser,
+            change: stache_macos::windows::ApplicationChange::Shown,
+        }),
+        world.feed.change(files, WindowChange::TitleChanged),
+        Input::GeometryBatch(vec![files]),
+    ]
+}
+
+/// Live 2026-11-29 (Zed): the unhide notice arrives after the timed re-reads
+/// gave up. It reads again; the resolved answer switches.
+#[test]
+fn a_sign_of_the_undecided_active_application_reads_again_and_its_answer_switches() {
+    let count = {
+        let (mut world, _, files) = dialog_world();
+        signs(&mut world, files).len()
+    };
+    for index in 0..count {
+        let (mut world, _, files) = undecided_browser();
+        let browser = files.application();
+        let sign = signs(&mut world, files).swap_remove(index);
+        let effects = world.send(sign);
+        assert_eq!(focus_reads(&effects, browser), 1, "sign {index}: {effects:?}");
+        focus_read(&mut world, browser, FocusOutcome::Resolved(files));
+        assert!(
+            world.ws("files").visible && !world.ws("term").visible,
+            "sign {index}"
+        );
+        assert_eq!(world.state.focus.window, Some(files));
+        assert_eq!(world.state.pending_focus.reread, None);
+        // Decided: a later sign reads nothing.
+        let sign = signs(&mut world, files).swap_remove(index);
+        assert_eq!(focus_reads(&world.send(sign), browser), 0, "sign {index}");
+    }
+}
+
+/// A burst of signs while a read is in flight issues no read; the read's
+/// `Unresolved` answer reads once more at once. Without a sign, it does not.
+#[test]
+fn signs_during_an_in_flight_read_are_one_read_after_its_unresolved_answer() {
+    let (mut world, _, files) = dialog_world();
+    let browser = files.application();
+    assert_eq!(focus_reads(&world.send(Input::Activated(browser)), browser), 1);
+    for sign in signs(&mut world, files) {
+        assert_eq!(focus_reads(&world.send(sign), browser), 0, "in flight");
+    }
+    let stamp = world.feed.stamp;
+    let effects = world.send(Input::Completion {
+        stamp,
+        result: CompletionResult::Focus(browser, FocusOutcome::Unresolved),
+    });
+    assert_eq!(focus_reads(&effects, browser), 1, "one read for the burst");
+    assert_eq!(
+        focus_reads(&world.send(Input::RereadFocus(browser)), browser),
+        0,
+        "never a second read in flight"
+    );
+    let effects = world.send(Input::Completion {
+        stamp,
+        result: CompletionResult::Focus(browser, FocusOutcome::Unresolved),
+    });
+    assert_eq!(focus_reads(&effects, browser), 0, "no sign: the backoff decides");
+    // A burst while nothing is in flight is one read too.
+    let reads: usize = signs(&mut world, files)
+        .into_iter()
+        .map(|sign| focus_reads(&world.send(sign), browser))
+        .sum();
+    assert_eq!(reads, 1);
+}
+
+/// Signs of an application that is not active, or whose focus is decided
+/// (resolved, or unmanaged for a dialog), issue nothing.
+#[test]
+fn signs_of_a_background_or_decided_application_read_nothing() {
+    // No longer active: another activation decided.
+    let (mut world, term, files) = undecided_browser();
+    let browser = files.application();
+    world.send(Input::Activated(term.application()));
+    for sign in signs(&mut world, files) {
+        assert_eq!(focus_reads(&world.send(sign), browser), 0);
+    }
+    assert!(world.ws("term").visible);
+    // An intent decides too.
+    let (mut world, _, files) = undecided_browser();
+    world.intent(Intent::FocusWorkspace("term".to_owned()));
+    for sign in signs(&mut world, files) {
+        assert_eq!(focus_reads(&world.send(sign), browser), 0);
+    }
+    // Never activated: a background application.
+    let (mut world, _, files) = dialog_world();
+    for sign in signs(&mut world, files) {
+        assert_eq!(focus_reads(&world.send(sign), browser), 0);
+    }
+    assert!(world.ws("term").visible);
+    // Unmanaged: the dialog rule holds, no read and no switch.
+    let (mut world, _, files) = dialog_world();
+    activate_for_dialog(&mut world, files);
+    for sign in signs(&mut world, files) {
+        assert_eq!(focus_reads(&world.send(sign), browser), 0);
+    }
+    assert!(world.ws("term").visible && !world.ws("files").visible);
+}
+
 // ------------------------------------------------------- background focus
 
 /// Terminal is frontmost on `term`; the browser, in the background on hidden

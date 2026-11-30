@@ -1133,15 +1133,30 @@ pub struct PendingFocus {
     /// like [`Self::unmanaged`], on any answer that is not unresolved, and on a
     /// focus of one of its windows.
     pub reread: Option<(ApplicationId, u64)>,
+    /// The active application showed a sign (a lifecycle or accessibility
+    /// notice, a geometry notice) while its focus read was in flight: an
+    /// `Unresolved` answer reads again at once instead of waiting for the
+    /// backoff. Ends with that answer, and like [`Self::reread`].
+    pub signalled: Option<ApplicationId>,
 }
 
 impl PendingFocus {
     /// Ends what an activation left undecided: the unmanaged-front mark (and
-    /// its re-hide request) and the unresolved-read backoff.
+    /// its re-hide request), the unresolved-read backoff and a held sign.
     pub(crate) const fn end_unmanaged(&mut self) {
         self.unmanaged = None;
         self.rehide = false;
         self.reread = None;
+        self.signalled = None;
+    }
+
+    /// Whether the focus decision of `application`, when it is the active
+    /// one, is still open: its read is in flight, or an `Unresolved` answer
+    /// waits for a re-read (also once the timed re-reads ran out).
+    #[must_use]
+    pub fn decision_open(&self, application: ApplicationId) -> bool {
+        self.inflight.contains(&application)
+            || self.reread.is_some_and(|(held, _)| held == application)
     }
 
     /// Ends the mark and the backoff only when they belong to `application`.
@@ -1157,6 +1172,9 @@ impl PendingFocus {
     pub(crate) fn end_reread_of(&mut self, application: ApplicationId) {
         if self.reread.is_some_and(|(held, _)| held == application) {
             self.reread = None;
+        }
+        if self.signalled == Some(application) {
+            self.signalled = None;
         }
     }
 }

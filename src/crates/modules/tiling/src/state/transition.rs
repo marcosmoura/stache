@@ -111,6 +111,8 @@ fn apply(state: &mut TilingState, input: Input, fx: &mut Vec<Effect>) {
                 if state.windows.contains_key(&token) {
                     fx.push(geometry_read(state, stamp, token));
                 }
+                // Moved and resized notices arrive coalesced here.
+                focus_sign(state, token.application());
             }
         }
         Input::Unconfirmed(scope, cause) => mark(state, scope, cause),
@@ -368,10 +370,12 @@ fn lifecycle(state: &mut TilingState, kind: LifecycleKind, info: AppInfo, fx: &m
         LifecycleKind::Hidden => {
             set_app_hidden(state, application, true);
             sign_of_life(state, application, LifeSign::Hidden);
+            focus_sign(state, application);
         }
         LifecycleKind::Unhidden => {
             set_app_hidden(state, application, false);
             sign_of_life(state, application, LifeSign::Unhidden);
+            focus_sign(state, application);
         }
         LifecycleKind::SpaceChanged => space_changed(state, fx),
     }
@@ -571,9 +575,18 @@ fn window_event(state: &mut TilingState, event: WindowEvent, fx: &mut Vec<Effect
         return;
     }
     state.last_event_sequence = state.last_event_sequence.max(event.sequence);
-    if let Some(application) = notified_application(&event.kind) {
+    let notified = notified_application(&event.kind);
+    if let Some(application) = notified {
         sign_of_life(state, application, LifeSign::Accessibility);
     }
+    window_event_kind(state, event, fx);
+    // After the event's own handling: a focus it followed decided already.
+    if let Some(application) = notified {
+        focus_sign(state, application);
+    }
+}
+
+fn window_event_kind(state: &mut TilingState, event: WindowEvent, fx: &mut Vec<Effect>) {
     match event.kind {
         WindowEventKind::Snapshot { snapshot, origin } => {
             if state.windows.contains_key(&snapshot.window) {
@@ -1076,6 +1089,28 @@ fn reread_focus(state: &mut TilingState, application: ApplicationId, fx: &mut Ve
             fx.push(Effect::ReadFocus { stamp, application });
         }
         _ => state.pending_focus.end_reread_of(application),
+    }
+}
+
+/// The active application showed a sign (its unhide or hide notice, any
+/// accessibility notification, a moved or resized notice of its windows) while
+/// its focus decision is open: read its focused window again. A sign is an
+/// event, never a timer, so this never gives up while the application stays
+/// active and undecided. One read at a time: a sign during an in-flight read
+/// is held, and an `Unresolved` answer reads again at once. A burst of signs
+/// is one read (the read set coalesces within a transition, the held sign
+/// across them). Nothing for an application in the background or whose focus
+/// is decided.
+fn focus_sign(state: &mut TilingState, application: ApplicationId) {
+    if state.active_application != Some(application)
+        || !state.pending_focus.decision_open(application)
+    {
+        return;
+    }
+    if state.pending_focus.inflight.contains(&application) {
+        state.pending_focus.signalled = Some(application);
+    } else {
+        state.pending_focus.reads.insert(application);
     }
 }
 
@@ -1708,6 +1743,10 @@ fn track_failed(state: &mut TilingState, application: ApplicationId, outcome: Tr
 /// when the answer is unknown (never a guess).
 fn focus_answer(state: &mut TilingState, application: ApplicationId, outcome: FocusOutcome) {
     state.pending_focus.inflight.remove(&application);
+    let signalled = state.pending_focus.signalled == Some(application);
+    if signalled {
+        state.pending_focus.signalled = None;
+    }
     let active = state.active_application == Some(application);
     match outcome {
         _ if !active => {}
@@ -1737,6 +1776,11 @@ fn focus_answer(state: &mut TilingState, application: ApplicationId, outcome: Fo
         FocusOutcome::Unresolved => {
             if state.pending_focus.reread.is_none_or(|(held, _)| held != application) {
                 state.pending_focus.reread = Some((application, state.sequence));
+            }
+            // The application showed a sign while this read was out: it may
+            // have come forward since, so read again now.
+            if signalled {
+                state.pending_focus.reads.insert(application);
             }
         }
         // A tracked window that cannot take the focus (minimized, an inactive

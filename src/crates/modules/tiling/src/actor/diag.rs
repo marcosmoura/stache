@@ -7,9 +7,10 @@
 //! caller, so no locking is needed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use stache_macos::applications::LifecycleKind;
-use stache_macos::windows::{IssuedKind, WindowActionOutcome, WindowInstance};
+use stache_macos::windows::{FocusOutcome, IssuedKind, WindowActionOutcome, WindowInstance};
 use stache_macos::{ApplicationId, DisplayId};
 use stache_sdk::ScopedLogger;
 
@@ -32,6 +33,9 @@ pub struct Diag {
     intent_sequence: u64,
     /// The application last reported kept on screen.
     kept_last: std::cell::Cell<Option<ApplicationId>>,
+    /// When each application's focus read was last queued, so its answer
+    /// names how long it took. One entry per application.
+    focus_sent: std::cell::RefCell<BTreeMap<ApplicationId, Instant>>,
 }
 
 /// A failed application as last reported.
@@ -133,6 +137,49 @@ impl Diag {
             }
             _ => {}
         }
+    }
+
+    /// Notes that a focus read of `application` was queued at `at`.
+    pub fn focus_read_sent(&self, application: ApplicationId, at: Instant) {
+        if self.logger.is_some() {
+            self.focus_sent.borrow_mut().insert(application, at);
+        }
+    }
+
+    /// Logs one focus read answer (debug): the application, the outcome and
+    /// how long the read took since it was queued.
+    pub fn focus_answer(
+        &self,
+        state: &TilingState,
+        application: ApplicationId,
+        outcome: FocusOutcome,
+        now: Instant,
+    ) {
+        let Some(logger) = &self.logger else { return };
+        let what = match outcome {
+            FocusOutcome::Resolved(window) if state.windows.contains_key(&window) => {
+                format!("resolved window {window:?}")
+            }
+            FocusOutcome::Resolved(window) => format!("resolved untracked window {window:?}"),
+            FocusOutcome::Unmanaged => "unmanaged".to_owned(),
+            FocusOutcome::Unresolved => "unresolved".to_owned(),
+            FocusOutcome::Failed(error) => format!("failed: {error:?}"),
+            other => format!("failed: {other:?}"),
+        };
+        let took = self.focus_sent.borrow_mut().remove(&application).map_or_else(
+            || "unknown time".to_owned(),
+            |sent| {
+                format!(
+                    "{:.1} ms",
+                    now.saturating_duration_since(sent).as_secs_f64() * 1000.0
+                )
+            },
+        );
+        logger.debug(format!(
+            "{} tiling: focus read {}: {what} in {took}",
+            self.origin.stamp(),
+            label(state, application)
+        ));
     }
 
     /// Logs a window focus notice (debug) and what it does: followed, not
@@ -678,6 +725,37 @@ mod tests {
         for line in expected {
             let found =
                 lines.iter().any(|held| held.starts_with("debug ") && held.ends_with(&line));
+            assert!(found, "{line} in {lines:?}");
+        }
+    }
+
+    #[test]
+    fn each_focus_read_answer_names_the_application_the_outcome_and_the_time() {
+        use std::time::Duration;
+        let mut feed = Feed::new(1);
+        let state = ready("", &[info(1, "com.a", "A")], &mut feed);
+        let (diag, lines) = diag();
+        let sent = Instant::now();
+        diag.focus_read_sent(app(1), sent);
+        diag.focus_answer(
+            &state,
+            app(1),
+            FocusOutcome::Unresolved,
+            sent + Duration::from_millis(512),
+        );
+        diag.focus_answer(
+            &state,
+            app(1),
+            FocusOutcome::Failed(stache_macos::ax::AxError::ApiDisabled),
+            sent,
+        );
+        let lines = lines.0.lock().expect("lines").clone();
+        let expected = [
+            "tiling: focus read A (com.a): unresolved in 512.0 ms",
+            "tiling: focus read A (com.a): failed: ApiDisabled in unknown time",
+        ];
+        for line in expected {
+            let found = lines.iter().any(|held| held.starts_with("debug ") && held.ends_with(line));
             assert!(found, "{line} in {lines:?}");
         }
     }
