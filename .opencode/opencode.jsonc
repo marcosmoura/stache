@@ -8,7 +8,7 @@
 
   "plugins": [
     {
-      "package": "github:marcosmoura/agent-workflow#main",
+      "package": "github:marcosmoura/agent-workflow#release",
       "options": {
         "restrictLead": true,
       },
