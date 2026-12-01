@@ -503,9 +503,13 @@ fn a_full_inbox_fails_open_for_a_new_down_and_never_loses_a_cancel() {
 #[test]
 fn a_slow_callback_goes_inert_but_leaves_the_press_tombstoned() {
     let (rig, _editor) = focused(HOLD);
-    let service_clock = Arc::clone(&rig.input_clock);
-    rig.clock.set_on_now(Some(Arc::new(move || {
-        service_clock.advance(Duration::from_millis(50));
+    // The tap thread itself is slow: every callback overruns the target,
+    // whatever the handler does.
+    let service_clock = Arc::downgrade(&rig.input_clock);
+    rig.input_clock.set_on_now(Some(Arc::new(move || {
+        if let Some(clock) = service_clock.upgrade() {
+            clock.advance(Duration::from_millis(50));
+        }
     })));
     // `HANDLER_SLOW_STREAK` slow callbacks in a row: the down, its repeat and
     // its up.
@@ -516,7 +520,7 @@ fn a_slow_callback_goes_inert_but_leaves_the_press_tombstoned() {
         Disposition::Suppress,
         "the tombstone swallows the up"
     );
-    rig.clock.set_on_now(None);
+    rig.input_clock.set_on_now(None);
     assert_eq!(rig.input.ledger_len(), 0);
     // The handler is inert now: a new down passes.
     assert_eq!(rig.q_down(), Disposition::Pass);

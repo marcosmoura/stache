@@ -992,6 +992,7 @@ describe('RELEASE-05-06 install guide', () => {
       '## Legacy removal',
       '## Config migration',
       '## CLI access',
+      '## Diagnostics',
       '## Uninstall',
     ]);
     expect(guide).toMatch(/no release has been published yet/i);

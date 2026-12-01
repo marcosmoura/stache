@@ -1,7 +1,7 @@
 //! Fakes for the input contract. They never touch a real tap or hotkey.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,8 @@ type Hook = Arc<dyn Fn() + Send + Sync>;
 pub struct FakeClock {
     now: Mutex<Instant>,
     hooks: Mutex<Vec<Hook>>,
+    on_now: Mutex<Option<Hook>>,
+    in_on_now: AtomicBool,
     waits: Mutex<Vec<Duration>>,
 }
 
@@ -28,6 +30,8 @@ impl FakeClock {
         Arc::new(Self {
             now: Mutex::new(Instant::now()),
             hooks: Mutex::new(Vec::new()),
+            on_now: Mutex::new(None),
+            in_on_now: AtomicBool::new(false),
             waits: Mutex::new(Vec::new()),
         })
     }
@@ -49,6 +53,13 @@ impl FakeClock {
         self.hooks.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::new(hook));
     }
 
+    /// Runs `hook` after every [`InputClock::now`] read, so a test can make
+    /// each timed callback slow whatever the callback itself does. Reads made
+    /// while the hook runs (an advance hook reading the time) do not rerun it.
+    pub fn set_on_now(&self, hook: Option<Hook>) {
+        *self.on_now.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
     /// Every timeout requested through `wait_for`.
     #[must_use]
     pub fn waits(&self) -> Vec<Duration> {
@@ -63,7 +74,17 @@ impl FakeClock {
 }
 
 impl InputClock for FakeClock {
-    fn now(&self) -> Instant { *self.now.lock().unwrap_or_else(PoisonError::into_inner) }
+    fn now(&self) -> Instant {
+        let now = *self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        let hook = self.on_now.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hook) = hook
+            && !self.in_on_now.swap(true, Ordering::SeqCst)
+        {
+            hook();
+            self.in_on_now.store(false, Ordering::SeqCst);
+        }
+        now
+    }
 
     fn wait_for(&self, signal: &AckSignal, timeout: Duration) {
         if signal.is_set() {
