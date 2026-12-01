@@ -247,6 +247,18 @@ impl FakeWindowAx {
         });
     }
 
+    /// Makes a node answer like the window elements a clamshell dark wake
+    /// lists: its role reads, but its `CGWindowID` and frame cannot be read.
+    /// The node keeps its identity, so every listing that returns it hands out
+    /// an element `CFEqual` to the ones handed out before.
+    pub fn unidentify(&self, id: NodeId) {
+        self.edit(id, |node| {
+            node.window_id = Err(WindowIdError::Ax(AxError::CannotComplete));
+            node.position = Err(AxError::CannotComplete);
+            node.size = Err(AxError::CannotComplete);
+        });
+    }
+
     /// Records an observer call in the same ordered log.
     pub fn record(&self, call: Call) { lock(&self.state).calls.push(call); }
 

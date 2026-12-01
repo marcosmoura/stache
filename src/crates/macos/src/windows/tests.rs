@@ -2683,6 +2683,7 @@ fn an_axhidden_request_after_the_epoch_ends_is_stale() {
     );
 }
 
+mod clamshell;
 mod frames;
 mod lease;
 mod rebind;

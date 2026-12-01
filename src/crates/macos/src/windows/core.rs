@@ -280,6 +280,9 @@ struct Enumeration<E> {
 struct Retire<E> {
     list: Vec<E>,
     unseen: VecDeque<u64>,
+    /// The listing held an element in transition (no readable id, or not
+    /// adopted): it rebinds by id but suspends and retires nothing.
+    incomplete: bool,
 }
 
 /// The owner-side budget for AX-heavy event work in one turn.
@@ -680,6 +683,20 @@ impl<S: WindowSystem> Core<S> {
         self.runtime
             .as_ref()
             .map_or(0, |rt| rt.apps.values().map(|app| app.windows.len()).sum())
+    }
+
+    /// Drops the recorded `CGWindowID` of a tracked window: the state a token
+    /// minted without its id (by a build before ids were required) is in.
+    #[cfg(test)]
+    pub(super) fn forget_window_id(&mut self, window: WindowInstance) {
+        if let Some(held) = self
+            .runtime
+            .as_mut()
+            .and_then(|rt| rt.apps.get_mut(&window.application()))
+            .and_then(|app| app.windows.iter_mut().find(|held| held.serial == window.serial()))
+        {
+            held.cg = None;
+        }
     }
 
     // ---- turn ----------------------------------------------------------
@@ -1346,8 +1363,13 @@ impl<S: WindowSystem> Core<S> {
                 return Err(Invalid::Unverified(error));
             }
         };
+        let identified = identify::<S>(system, &mut app.windows[index]);
         let element = &app.windows[index].element;
         if list.iter().any(|candidate| ax.same_element(candidate, element)) {
+            // Listed without a readable id: not the window itself yet.
+            if !identified {
+                return Err(Invalid::Unverified(AxError::CannotComplete));
+            }
             rt.note_success();
             return Ok(index);
         }
@@ -1361,9 +1383,19 @@ impl<S: WindowSystem> Core<S> {
             rt.note_success();
             return Ok(index);
         }
+        // A listing holding an element without an id (a dark wake) proves
+        // nothing about this window.
+        if unidentified(system, app, &list) {
+            return Err(Invalid::Unverified(AxError::CannotComplete));
+        }
         // Not a member any more: suspend it while its element lives, retire the
-        // token otherwise, and tell the consumer.
-        let liveness = element_alive::<S>(system, &app.windows[index]);
+        // token otherwise (a ghost without an id is never alive), and tell the
+        // consumer.
+        let liveness = if identified {
+            element_alive::<S>(system, &app.windows[index])
+        } else {
+            Liveness::Dead
+        };
         if let Liveness::Unknown(error) = liveness {
             rt.note_error(error);
             return Err(Invalid::Unverified(error));
@@ -1946,6 +1978,11 @@ fn adopt<S: WindowSystem>(
     if let Some(index) =
         app.windows.iter().position(|held| ax.same_element(&held.element, &element))
     {
+        // A held element listed without a readable id (a clamshell dark wake
+        // hands the same element out again) is no proof the window is back.
+        if !identify::<S>(system, &mut app.windows[index]) {
+            return Adopted::Transient;
+        }
         app.trace.cg = app.windows[index].cg;
         let returned = app.windows[index].suspended.take().is_some();
         return Adopted::Existing { index, returned };
@@ -1963,7 +2000,14 @@ fn adopt<S: WindowSystem>(
     // The same window (same `CGWindowID`) under a new element: macOS hands
     // out new elements during a display reconfiguration, and the old one may
     // still answer. Rebind the held window instead of minting a second token.
-    if let Ok(cg) = ax.window_id(&element) {
+    let id = ax.window_id(&element);
+    // A `CGWindowID` is a window's identity: while ids can be read at all, an
+    // element whose id cannot be read (in transition, as during a clamshell
+    // dark wake or a tab switch) is not adopted; a later listing adopts it.
+    if unreadable(id) && ax.window_id_capability() == WindowIdCapability::Available {
+        return Adopted::Transient;
+    }
+    if let Ok(cg) = id {
         app.trace.cg = Some(cg);
         let claim = claimant::<S>(system, app, cg);
         app.trace.claim = Some(match claim {
@@ -2005,14 +2049,10 @@ fn adopt<S: WindowSystem>(
         TabBarRead::NotRead
     };
     let snapshot = read_snapshot(ax, &element, window, observed, reads.tabs, tab);
-    // A window in transition (a tab group switching or closing) answers with
-    // no id and no readable tab bar. It is not adopted: no token is minted and
-    // its registrations are removed, so a later listing adopts it once it
-    // settles.
-    if tab == TabBarRead::Unreadable
-        && ax.window_id_capability() == WindowIdCapability::Available
-        && snapshot.cg_window_id.is_none()
-    {
+    // Its id could not be read again (it is in transition): it is not
+    // adopted, no token is minted and its registrations are removed, so a
+    // later listing adopts it once it settles.
+    if id.is_ok() && snapshot.cg_window_id.is_none() {
         unregister(app, key);
         let _ =
             next_serial.compare_exchange(serial + 1, serial, Ordering::SeqCst, Ordering::SeqCst);
@@ -2139,6 +2179,52 @@ fn known_id<S: WindowSystem>(system: &S, held: &Tracked<Element<S>>) -> Option<u
         ax.set_messaging_timeout(&held.element, ELEMENT_TIMEOUT).ok()?;
         ax.window_id(&held.element).ok()
     })
+}
+
+/// Whether the tracked window `held` has a known `CGWindowID`: the recorded one,
+/// or one read from its element now (and recorded). Always `true` where ids
+/// cannot be read at all. A window without one is a ghost of a transitional
+/// element (minted without an id): never listed again as itself, never alive.
+fn identify<S: WindowSystem>(system: &S, held: &mut Tracked<Element<S>>) -> bool {
+    if held.cg.is_some() || system.ax().window_id_capability() != WindowIdCapability::Available {
+        return true;
+    }
+    let ax = system.ax();
+    let id = ax
+        .set_messaging_timeout(&held.element, ELEMENT_TIMEOUT)
+        .map_err(crate::ax::WindowIdError::Ax)
+        .and_then(|()| ax.window_id(&held.element));
+    held.cg = id.ok();
+    !unreadable(id)
+}
+
+/// Whether `list` is incomplete evidence: it holds an element whose
+/// `CGWindowID` cannot be read (a window in transition). Such a listing proves
+/// nothing about the windows it misses, so none is suspended or retired on it.
+/// Elements of tracked windows with a known id are not read again.
+fn unidentified<S: WindowSystem>(system: &S, app: &AppState<S>, list: &[Element<S>]) -> bool {
+    let ax = system.ax();
+    if ax.window_id_capability() != WindowIdCapability::Available {
+        return false;
+    }
+    list.iter().any(|candidate| {
+        let known = app
+            .windows
+            .iter()
+            .any(|held| held.cg.is_some() && ax.same_element(&held.element, candidate));
+        !known
+            && (ax.set_messaging_timeout(candidate, ELEMENT_TIMEOUT).is_err()
+                || unreadable(ax.window_id(candidate)))
+    })
+}
+
+/// Whether a `CGWindowID` read failed for this element (an AX failure or the
+/// null id), as opposed to ids being unsupported altogether.
+const fn unreadable(id: Result<u32, crate::ax::WindowIdError>) -> bool {
+    matches!(
+        id,
+        Err(crate::ax::WindowIdError::Ax(_) | crate::ax::WindowIdError::NoWindow)
+    )
 }
 
 /// Rebinds the tracked window at `index` to `element`, the same window under a
@@ -2328,7 +2414,8 @@ fn begin_retirement<S: WindowSystem>(
             true
         }
         Ok(list) => {
-            en.retire = Some(Retire { list, unseen });
+            let incomplete = en.transient > 0 || unidentified(system, app, &list);
+            en.retire = Some(Retire { list, unseen, incomplete });
             false
         }
     }
@@ -2356,11 +2443,17 @@ fn retire_step<S: WindowSystem>(
     let Some(index) = app.windows.iter().position(|held| held.serial == serial) else {
         return false;
     };
+    let identified = identify::<S>(system, &mut app.windows[index]);
     let present = retire
         .list
         .iter()
         .any(|candidate| ax.same_element(candidate, &app.windows[index].element));
     if present {
+        // Listed without a readable id: in transition, never reported (the
+        // listing is incomplete already).
+        if !identified {
+            return false;
+        }
         // Created while the pages were read, or listed again: report it.
         app.windows[index].suspended = None;
         let snapshot = reread::<S>(system, adapter, epoch, app, index, reads);
@@ -2382,7 +2475,16 @@ fn retire_step<S: WindowSystem>(
             });
             return false;
         }
-        let liveness = element_alive::<S>(system, &app.windows[index]);
+        // An incomplete listing proves nothing about the windows it misses.
+        if retire.incomplete {
+            return false;
+        }
+        // A ghost (no id, unlisted) is never kept suspended.
+        let liveness = if identified {
+            element_alive::<S>(system, &app.windows[index])
+        } else {
+            Liveness::Dead
+        };
         for kind in depart::<S>(adapter, epoch, app, index, liveness) {
             rt.emit(kind);
         }
@@ -2483,9 +2585,10 @@ fn depart<S: WindowSystem>(
 }
 
 /// Suspends the tracked windows a complete, fresh `AXWindows` listing no longer
-/// holds while their elements are alive. Windows with dead elements are left
-/// for their destroy notification or the next listing. A listing at the cap is
-/// no proof of absence and suspends nothing.
+/// holds while their elements are alive, and retires the ones without an id
+/// (ghosts). Windows with dead elements are left for their destroy
+/// notification or the next listing. A listing at the cap, or one holding an
+/// element whose id cannot be read, is no proof of absence: it only rebinds.
 fn suspend_unlisted<S: WindowSystem>(
     system: &S,
     adapter: AdapterId,
@@ -2507,16 +2610,31 @@ fn suspend_unlisted<S: WindowSystem>(
         })
         .map(|held| held.serial)
         .collect();
+    let mut left = Vec::new();
     for serial in absent {
         let Some(index) = app.windows.iter().position(|held| held.serial == serial) else {
             continue;
         };
         // The same window listed under a new element (same `CGWindowID`) is
         // rebound silently, whatever its old element still answers.
-        if rebind_from(system, app, index, list) {
-            continue;
+        if !rebind_from(system, app, index, list) {
+            left.push(serial);
         }
-        if element_alive::<S>(system, &app.windows[index]) == Liveness::Alive {
+    }
+    // A listing holding an element without an id proves nothing about the
+    // windows it misses.
+    if left.is_empty() || unidentified(system, app, list) {
+        return kinds;
+    }
+    for serial in left {
+        let Some(index) = app.windows.iter().position(|held| held.serial == serial) else {
+            continue;
+        };
+        // A ghost (no id) is retired and a live window suspended; a dead one
+        // is left for its destroy notification or the next listing.
+        if !identify::<S>(system, &mut app.windows[index]) {
+            kinds.extend(depart::<S>(adapter, epoch, app, index, Liveness::Dead));
+        } else if element_alive::<S>(system, &app.windows[index]) == Liveness::Alive {
             kinds.extend(depart::<S>(adapter, epoch, app, index, Liveness::Alive));
         }
     }
@@ -2545,8 +2663,14 @@ fn focused_token<S: WindowSystem>(
     let id = app.id;
     let token =
         |serial: u64| FocusOutcome::Resolved(WindowInstance::new(adapter, epoch, id, serial));
-    if let Some(held) = app.windows.iter().find(|held| ax.same_element(&held.element, &focused)) {
-        return Ok(token(held.serial));
+    if let Some(index) =
+        app.windows.iter().position(|held| ax.same_element(&held.element, &focused))
+    {
+        // A held element without a readable id names no window yet.
+        if !identify::<S>(system, &mut app.windows[index]) {
+            return Ok(FocusOutcome::Unresolved);
+        }
+        return Ok(token(app.windows[index].serial));
     }
     // A new element: unreadable proves nothing.
     if ax.set_messaging_timeout(&focused, ELEMENT_TIMEOUT).is_err() {

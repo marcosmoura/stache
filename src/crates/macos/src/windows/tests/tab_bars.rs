@@ -236,12 +236,11 @@ fn a_window_in_transition_is_neither_adopted_nor_destroyed_and_settles_later() {
         "the transient window is not adopted"
     );
     assert_eq!(unsettled(&events), 1);
-    assert_eq!(
-        gone(&events),
-        vec![before[0].window],
-        "only the unlisted window left"
+    assert!(
+        gone(&events).is_empty(),
+        "a listing holding a window in transition retires nothing"
     );
-    assert_eq!(h.core.tracked_windows(), 0, "no token was minted for it");
+    assert_eq!(h.core.tracked_windows(), 1, "no token was minted for it");
     assert!(
         h.obs.registrations(9).iter().all(|(node, _)| *node != remaining),
         "its registrations did not stay behind"
@@ -257,6 +256,7 @@ fn a_window_in_transition_is_neither_adopted_nor_destroyed_and_settles_later() {
     assert_eq!(after.len(), 1);
     assert_eq!(bar(&after[0]).id, first_bar.id);
     assert_eq!(unsettled(&events), 0);
+    assert_eq!(gone(&events), vec![before[0].window], "the closed tab left");
     assert_eq!(
         after[0].window.serial(),
         before[0].window.serial() + 1,
@@ -287,7 +287,7 @@ fn a_creation_in_transition_asks_for_a_later_listing() {
 }
 
 #[test]
-fn a_window_without_an_id_but_with_a_readable_tree_is_still_adopted() {
+fn a_window_without_an_id_is_transient_even_with_a_readable_tree() {
     let mut h = H::with_options(256, false, true);
     let window = window_node(&h.ax, 1);
     h.ax.edit(window, |node| {
@@ -297,13 +297,13 @@ fn a_window_without_an_id_but_with_a_readable_tree_is_still_adopted() {
     app_node(&h.ax, 9, vec![window]);
     h.track(app(1), 9);
     h.settle();
-    let shots = snapshots(&h.events());
-    assert_eq!(
-        shots.len(),
-        1,
-        "only an unreadable tab bar makes a window transient"
+    let events = h.events();
+    assert!(
+        snapshots(&events).is_empty(),
+        "a window id is the identity: no token without one"
     );
-    assert_eq!(shots[0].tab_bar, TabBarRead::None);
+    assert_eq!(unsettled(&events), 1);
+    assert_eq!(h.core.tracked_windows(), 0);
 }
 
 #[test]

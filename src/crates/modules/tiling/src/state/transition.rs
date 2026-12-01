@@ -978,6 +978,15 @@ fn ingest(
         }
         return;
     }
+    // The same window (same `CGWindowID`) held back or suspended under another
+    // token: the new token takes its place, never a fresh tile.
+    if let Some(old) = readopted(state, application, token, snapshot.cg_window_id) {
+        readopt(state, old, snapshot, observed, adopted_seq);
+        if live {
+            adopted_focus(state, token);
+        }
+        return;
+    }
     if let Some(cg) = snapshot.cg_window_id {
         // A numeric CGWindowID is metadata: a different token owning it is stale.
         if let Some(old) = state.cg_index.insert(cg, token)
@@ -1281,6 +1290,32 @@ fn hand_over(
         fullscreen_rechecks: 0,
         relists_spent: false,
     });
+    replace_token(state, old, new);
+    frames::transfer(state, old, new);
+    if dead {
+        drop_replaced(state, old, previous.cg_window_id);
+    } else if let Some(window) = state.windows.get_mut(&old) {
+        window.desired = DesiredWindow::default();
+        window.suspended = true;
+        window.relists_spent = false;
+        window.slot_held = false;
+        window.returning = false;
+        window.arrival = false;
+        window.tab_group = group;
+    }
+    if let Some(cg) = snapshot.cg_window_id {
+        state.cg_index.insert(cg, new);
+    }
+    state.diagnostics.tab_handovers += 1;
+    if state.tab_outbox.handovers.len() < super::MAX_PENDING_HANDOVERS {
+        state.tab_outbox.handovers.push((old, new));
+    }
+    tab_sync::observe(state, snapshot, false);
+}
+
+/// `old`'s places (workspace order, focused window, focus and focus history)
+/// go to `new`.
+fn replace_token(state: &mut TilingState, old: WindowInstance, new: WindowInstance) {
     for workspace in &mut state.workspaces {
         for held in &mut workspace.order {
             if *held == old {
@@ -1304,31 +1339,83 @@ fn hand_over(
     // fresh token, but keep the invariant cheap.
     let mut seen = BTreeSet::new();
     state.focus_history.retain(|held| seen.insert(*held));
-    frames::transfer(state, old, new);
-    if dead {
-        state.windows.remove(&old);
-        state.cg_index.retain(|_, held| *held != old);
-        for scan in state.reconcile.scans.values_mut() {
-            scan.seen.remove(&old);
-        }
-        tab_sync::forget_window(state, old, previous.cg_window_id);
-        state.excluded.remove(&old);
-        tombstone(state, old);
-    } else if let Some(window) = state.windows.get_mut(&old) {
-        window.desired = DesiredWindow::default();
-        window.suspended = true;
-        window.relists_spent = false;
-        window.slot_held = false;
-        window.returning = false;
-        window.arrival = false;
-        window.tab_group = group;
+}
+
+/// Forgets `old`, whose places went to another token, and tombstones it: it
+/// never authorizes anything again.
+fn drop_replaced(state: &mut TilingState, old: WindowInstance, cg: Option<u32>) {
+    state.windows.remove(&old);
+    state.cg_index.retain(|_, held| *held != old);
+    for scan in state.reconcile.scans.values_mut() {
+        scan.seen.remove(&old);
     }
+    tab_sync::forget_window(state, old, cg);
+    state.excluded.remove(&old);
+    tombstone(state, old);
+}
+
+/// The window held under `token`'s `CGWindowID` while it is held back
+/// (departing) or suspended: the same window, which the owner lost and adopted
+/// again under `token`.
+fn readopted(
+    state: &TilingState,
+    application: ApplicationId,
+    token: WindowInstance,
+    cg: Option<u32>,
+) -> Option<WindowInstance> {
+    let old = *state.cg_index.get(&cg?)?;
+    state
+        .windows
+        .get(&old)
+        .filter(|window| {
+            old != token
+                && window.application == application
+                && (window.departing.is_some() || window.suspended)
+        })
+        .map(|_| old)
+}
+
+/// `new` is `old` (same `CGWindowID`) adopted again under a new token: it takes
+/// `old`'s place (workspace, order position, flags, focus, focus history and
+/// frame record) instead of a fresh tile, and `old` is dropped and tombstoned.
+/// A window whose tile was already released is placed like a new one.
+fn readopt(
+    state: &mut TilingState,
+    old: WindowInstance,
+    snapshot: &WindowSnapshot,
+    observed: ObservedWindow,
+    adopted_seq: Option<u64>,
+) {
+    let new = snapshot.window;
+    let Some(previous) = state.windows.get(&old).cloned() else {
+        return;
+    };
+    state.windows.insert(new, WindowState {
+        token: new,
+        application: previous.application,
+        cg_window_id: snapshot.cg_window_id,
+        desired: previous.desired,
+        observed,
+        adopted_seq,
+        inactive_tab: false,
+        tab_bar: merged_tab_bar(previous.tab_bar, snapshot.tab_bar),
+        departing: None,
+        suspended: false,
+        slot_held: false,
+        tab_group: previous.tab_group,
+        arrival: false,
+        returning: false,
+        fullscreen_rechecks: 0,
+        relists_spent: false,
+    });
+    replace_token(state, old, new);
+    frames::transfer(state, old, new);
+    drop_replaced(state, old, previous.cg_window_id);
     if let Some(cg) = snapshot.cg_window_id {
         state.cg_index.insert(cg, new);
     }
-    state.diagnostics.tab_handovers += 1;
-    if state.tab_outbox.handovers.len() < super::MAX_PENDING_HANDOVERS {
-        state.tab_outbox.handovers.push((old, new));
+    if previous.desired.workspace.is_none() {
+        assign(state, new);
     }
     tab_sync::observe(state, snapshot, false);
 }
@@ -1577,26 +1664,7 @@ fn finish_scan(state: &mut TilingState, application: ApplicationId, truncated: b
         if !unsettled {
             close_departing(state, application, Some(scan.floor));
             slots::settle(state, application);
-        }
-        // A window adopted before the scan began and absent from it is gone: its
-        // destroy was missed. Windows adopted after the floor are kept.
-        let missing: Vec<WindowInstance> = state
-            .windows
-            .values()
-            .filter(|w| {
-                w.application == application
-                    && w.departing.is_none()
-                    && !w.suspended
-                    && w.adopted_seq.is_some_and(|seq| seq <= scan.floor)
-                    && !scan.seen.contains(&w.token)
-            })
-            .map(|w| w.token)
-            .collect();
-        for token in missing {
-            destroy_or_depart(state, token);
-            if !state.windows.contains_key(&token) {
-                state.diagnostics.missed_destroys_repaired += 1;
-            }
+            repair_missed(state, application, &scan);
         }
     }
     state.diagnostics.reconciliations_completed += 1;
@@ -1604,6 +1672,30 @@ fn finish_scan(state: &mut TilingState, application: ApplicationId, truncated: b
         state.reconcile.consecutive_overflows = 0;
     }
     follow_unlisted(state, application);
+}
+
+/// A window adopted before the scan began and absent from a settled listing is
+/// gone: its destroy was missed. Windows adopted after the floor are kept. An
+/// unsettled listing never repairs: it did not report every window it holds.
+fn repair_missed(state: &mut TilingState, application: ApplicationId, scan: &super::Scan) {
+    let missing: Vec<WindowInstance> = state
+        .windows
+        .values()
+        .filter(|w| {
+            w.application == application
+                && w.departing.is_none()
+                && !w.suspended
+                && w.adopted_seq.is_some_and(|seq| seq <= scan.floor)
+                && !scan.seen.contains(&w.token)
+        })
+        .map(|w| w.token)
+        .collect();
+    for token in missing {
+        destroy_or_depart(state, token);
+        if !state.windows.contains_key(&token) {
+            state.diagnostics.missed_destroys_repaired += 1;
+        }
+    }
 }
 
 pub(super) fn mark(state: &mut TilingState, scope: Scope, cause: Cause) {

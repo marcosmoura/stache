@@ -380,6 +380,82 @@ fn same_app_cg_window_id_reuse_never_leaks_the_old_token() {
 }
 
 #[test]
+fn a_suspended_window_adopted_again_under_a_new_token_keeps_its_place() {
+    let (state, mut feed) = fresh_state();
+    let (a, b, c, again) = (
+        feed.token(1, 1),
+        feed.token(1, 2),
+        feed.token(1, 3),
+        feed.token(1, 4),
+    );
+    let (state, _) = run(state, vec![
+        feed.created(a, "a", 1),
+        feed.created(b, "b", 2),
+        feed.created(c, "c", 3),
+        feed.change(b, WindowChange::Focused),
+    ]);
+    let order = state.workspaces[0].order.clone();
+    let at = order.iter().position(|held| *held == b).expect("b is tiled");
+    // The owner lost the window (a dark wake) and lists it under a new token
+    // carrying the same `CGWindowID`.
+    let (state, _) = run(state, vec![
+        feed.change(b, WindowChange::Suspended),
+        feed.enumerated(again, "b", 2),
+    ]);
+    let mut expected = order;
+    expected[at] = again;
+    assert_eq!(state.workspaces[0].order, expected, "same place, not a new tile");
+    assert_eq!(state.focus.window, Some(again));
+    assert_eq!(state.workspaces[0].focused_window, Some(again));
+    assert_eq!(state.cg_index[&2], again);
+    assert!(!state.windows.contains_key(&b) && state.is_tombstoned(b));
+    assert!(!state.windows[&again].suspended);
+}
+
+#[test]
+fn an_unsettled_listing_repairs_no_missed_destroy() {
+    let (state, mut feed) = fresh_state();
+    let (keep, unseen) = (feed.token(1, 1), feed.token(1, 2));
+    let (state, _) = run(state, vec![
+        feed.created(keep, "k", 1),
+        feed.created(unseen, "u", 2),
+    ]);
+    let (state, _) = step(
+        state,
+        Input::Unconfirmed(Scope::App(app(1)), Cause::SemanticOverflow),
+    );
+    // The listing held a window in transition: the owner reported only what it
+    // could identify, which proves nothing about the others.
+    let (state, _) = run(state, vec![
+        feed.enumerated(keep, "k", 1),
+        feed.input(WindowEventKind::EnumerationUnsettled {
+            application: app(1),
+            windows: 1,
+        }),
+        feed.complete(app(1)),
+    ]);
+    assert!(
+        state.windows.contains_key(&unseen),
+        "kept through an unsettled listing"
+    );
+    assert_eq!(state.diagnostics.missed_destroys_repaired, 0);
+    assert_eq!(state.workspaces[0].order, vec![keep, unseen]);
+    // The dark wake ends: the clean listing reports both windows under their
+    // tokens (rebound by the owner) and the layout is the one before.
+    let (state, _) = step(
+        state,
+        Input::Unconfirmed(Scope::App(app(1)), Cause::SemanticOverflow),
+    );
+    let (state, _) = run(state, vec![
+        feed.enumerated(keep, "k", 1),
+        feed.enumerated(unseen, "u", 2),
+        feed.complete(app(1)),
+    ]);
+    assert_eq!(state.workspaces[0].order, vec![keep, unseen]);
+    assert_eq!(state.windows.len(), 2);
+}
+
+#[test]
 fn create_focus_destroy_ordering_leaves_no_residue() {
     let (state, mut feed) = fresh_state();
     let w = feed.token(1, 1);
